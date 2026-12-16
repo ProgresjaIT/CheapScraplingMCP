@@ -113,7 +113,7 @@ jobs/<job_id>.json                stan zadań
    ```
    Komendę startową (`python /app/app.py`) loader odczyta z obrazu.
 3. Przy zatwierdzaniu: limit pamięci 1,5–3 GB (Chromium), profil agenta, który ma scrapować.
-4. Opcjonalnie w `.env` serwera: `SCRAPING_HOST_DIR=/home/ubuntu/shared/scraping`, żeby wyniki podawały ścieżkę z hosta.
+Żadnych zmiennych ani sekretów nie trzeba ustawiać (patrz niżej, wszystkie są opcjonalne).
 
 ## Instrukcja do profilu agenta
 
@@ -132,7 +132,6 @@ Scrapowanie: używaj narzędzi cheap-scrapling.
 
 ```bash
 python -m venv venv && venv/Scripts/pip install -r requirements-dev.txt   # Windows: venv\Scripts\...
-cp .env.example .env
 python -m pytest            # testy na lokalnym serwerze HTTP, bez internetu; testy klikania potrzebują
                             # lokalnego Chrome (inaczej są pomijane)
 python app.py               # serwer MCP na stdio
@@ -140,6 +139,18 @@ python app.py --http        # albo streamable HTTP
 ```
 
 Tryb `browser` lokalnie wymaga `scrapling install` (pobiera Chromium).
+
+## Ustawienia (wszystkie opcjonalne)
+
+Zmienne środowiskowe, np. w dashboardzie loadera albo lokalnie w `.env`:
+
+| Zmienna | Domyślnie | Co robi |
+|---|---|---|
+| `SCRAPING_DIR` | `/shared/scraping` | folder na przepisy i CSV; lokalnie np. `./var/scraping` |
+| `SCRAPING_HOST_DIR` | puste | ta sama ścieżka widziana z hosta (`/home/ubuntu/shared/scraping`), pokazywana w wynikach |
+| `MAX_PAGES_LIMIT` | 500 | najwięcej stron na jedno uruchomienie |
+| `MIN_DELAY_S` | 0.5 | najkrótsza przerwa między stronami (s) |
+| `MAX_PARALLEL_JOBS` | 2 | ile przepisów może działać naraz |
 
 ## Limity bezpieczeństwa
 
