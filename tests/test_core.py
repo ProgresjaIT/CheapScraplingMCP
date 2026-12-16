@@ -154,8 +154,14 @@ def test_tools_end_to_end(site, settings):
     assert "Zapisano" in call(srv, "save_recipe", name="shop", recipe=recipe_for(site))
     assert json.loads(call(srv, "find_recipe", url=f"{site}/page-9.html"))[0]["name"] == "shop"
     job_id = json.loads(call(srv, "run_recipe", name="shop"))["job_id"]
-    srv.jobs.wait(job_id)
-    st = json.loads(call(srv, "job_status", job_id=job_id))
+    st = json.loads(call(srv, "job_status", job_id=job_id, wait_s=30))  # waits server-side, no polling
     assert st["status"] == "done" and st["items"] == 12
+    assert "csv_path" not in st and st["file"].startswith("/home/ubuntu/shared/scraping/output/shop/")
+    assert [r["title"] for r in st["sample"]] == ["Książka numer 1", "Książka numer 2", "Książka numer 3"]
+    page = json.loads(call(srv, "preview_results", name="shop", offset=5, rows=5))
+    assert page["total_rows"] == 12 and [r["title"] for r in page["rows"]] == [f"Książka numer {i}" for i in range(6, 11)]
+    assert page["file"] == "/home/ubuntu/shared/scraping/output/shop/latest.csv" and "_source_url" not in page["rows"][0]
+    assert "Błąd" in call(srv, "preview_results", name="shop", run="../x.csv")
+    assert "nie był jeszcze uruchamiany" in call(srv, "preview_results", name="nowy")
     assert json.loads(call(srv, "list_recipes"))[0]["last_run"]["items"] == 12
     assert "Błąd" in call(srv, "run_recipe", name="nie-ma")

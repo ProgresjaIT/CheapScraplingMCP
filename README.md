@@ -15,10 +15,11 @@ podsumowanie (liczba wierszy, ścieżka pliku, ostrzeżenia). Gdy wracasz do zna
 | `test_recipe(recipe, url?)` | uruchamia przepis na jednej stronie: 3 przykładowe wiersze, % pustych pól, następna strona |
 | `save_recipe(name, recipe)` | zapisuje przepis |
 | `run_recipe(name, max_pages?, start_urls?, max_items?)` | startuje zbieranie w tle, zwraca `job_id` |
-| `job_status(job_id)` | postęp, liczba wierszy, plik CSV, ostrzeżenia |
+| `job_status(job_id, wait_s?)` | czeka do `wait_s` s (domyślnie 25, max 55) na koniec zadania, potem zwraca postęp, liczbę wierszy, plik CSV, ostrzeżenia i 3 przykładowe wiersze |
+| `preview_results(name, offset?, rows?, run?)` | wiersze z CSV (np. firmy 6–10: `offset=5, rows=5`), bo agent nie widzi plików na serwerze |
 | `list_recipes()` | wszystkie przepisy z ostatnim uruchomieniem |
 
-Definicje narzędzi to ok. 1 tys. tokenów (pełny Scrapling MCP: ok. 3 tys.).
+Definicje narzędzi to ok. 1,5 tys. tokenów (pełny Scrapling MCP: ok. 3 tys.).
 
 ## Przepis
 
@@ -96,6 +97,9 @@ output/<nazwa>/latest.csv         kopia ostatniego wyniku
 jobs/<job_id>.json                stan zadań
 ```
 
+`jobs/` sprząta się sam (przy starcie serwera i po każdym zadaniu): znikają pliki zakończonych zadań
+starsze niż 7 dni. `recipes/` i `output/` nie są nigdy ruszane automatycznie.
+
 ## Instalacja przez mcp_loader
 
 1. Na serwerze przygotuj folder (kontener działa jako uid 10010):
@@ -119,13 +123,14 @@ jobs/<job_id>.json                stan zadań
 
 ```
 Scrapowanie: używaj narzędzi cheap-scrapling.
-1. Zawsze najpierw find_recipe(url). Jeśli jest przepis: run_recipe, potem job_status co 15–30 s.
+1. Zawsze najpierw find_recipe(url). Jeśli jest przepis: run_recipe, potem job_status (sam czeka na koniec, nie używaj sleep).
 2. Jeśli nie ma: inspect_page(url) → ułóż przepis → test_recipe, aż przykładowe wiersze będą poprawne → save_recipe → run_recipe.
 3. Nie przepisuj użytkownikowi treści stron. Podaj liczbę wierszy, ścieżkę CSV i ostrzeżenia.
 4. Ostrzeżenie o pustych polach albo 0 elementów oznacza, że strona się zmieniła: inspect_page i popraw przepis (save_recipe z overwrite=true).
 5. fetcher "browser" tylko gdy "http" nie wystarcza (JavaScript, blokada 403/429/503).
 6. Gdy dane (np. www firmy) pokazują się dopiero po kliknięciu elementu: inspect_page z click i css_selector="[role=dialog]", potem przepis z sekcją detail.
 7. Unikaj generowanych klas (sc-…, css-…, eRZbPQ): używaj tagów, ról, atrybutów i :has().
+8. Pliki CSV nie są dla ciebie widoczne (bez terminala): wiersze pokazuj przez preview_results.
 ```
 
 ## Rozwój lokalny
@@ -147,10 +152,11 @@ Zmienne środowiskowe, np. w dashboardzie loadera albo lokalnie w `.env`:
 | Zmienna | Domyślnie | Co robi |
 |---|---|---|
 | `SCRAPING_DIR` | `/shared/scraping` | folder na przepisy i CSV; lokalnie np. `./var/scraping` |
-| `SCRAPING_HOST_DIR` | puste | ta sama ścieżka widziana z hosta (`/home/ubuntu/shared/scraping`), pokazywana w wynikach |
+| `SCRAPING_HOST_DIR` | `/home/ubuntu/shared/scraping` (w obrazie Dockera; lokalnie puste) | ta sama ścieżka widziana z hosta, pokazywana w wynikach |
 | `MAX_PAGES_LIMIT` | 500 | najwięcej stron na jedno uruchomienie |
 | `MIN_DELAY_S` | 0.5 | najkrótsza przerwa między stronami (s) |
 | `MAX_PARALLEL_JOBS` | 2 | ile przepisów może działać naraz |
+| `JOBS_KEEP_DAYS` | 7 | po ilu dniach znikają pliki zakończonych zadań z `jobs/` |
 
 ## Limity bezpieczeństwa
 

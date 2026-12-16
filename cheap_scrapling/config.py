@@ -27,6 +27,7 @@ class Settings:
     max_pages_limit: int = 500
     min_delay_s: float = 0.5
     max_parallel_jobs: int = 2
+    jobs_keep_days: float = 7  # finished job status files older than this are deleted
 
     @property
     def recipes_dir(self) -> Path:
@@ -59,4 +60,5 @@ class Settings:
             max_pages_limit=int(e("MAX_PAGES_LIMIT", "500")),
             min_delay_s=float(e("MIN_DELAY_S", "0.5")),
             max_parallel_jobs=int(e("MAX_PARALLEL_JOBS", "2")),
+            jobs_keep_days=float(e("JOBS_KEEP_DAYS", "7")),
         )

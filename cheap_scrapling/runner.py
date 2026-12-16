@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cheap_scrapling.cleanup import cleanup
 from cheap_scrapling.config import Settings
 from cheap_scrapling.extract import next_page_url
 from cheap_scrapling.fetch import blocked_hint, open_fetcher, status_of
@@ -35,7 +36,17 @@ class JobManager:
         self.lock = threading.Lock()
         self.jobs: dict[str, dict] = {}
         self.running: set[str] = set()  # recipe names with a queued or running job
+        self.busy: set[Path] = set()  # job files of unfinished jobs: cleanup must not touch them
         self._mark_interrupted()
+        self.tidy()
+
+    def tidy(self) -> dict[str, int]:
+        with self.lock:
+            busy = set(self.busy)
+        try:
+            return cleanup(self.s, busy)
+        except OSError:
+            return {}
 
     def _mark_interrupted(self) -> None:
         """Jobs left queued/running by a previous process (restart, crash) will never finish: say so."""
@@ -82,6 +93,20 @@ class JobManager:
             return json.loads(p.read_text(encoding="utf-8"))
         raise RecipeError(f"Nie ma zadania {job_id}.")
 
+    def sample(self, job: dict, rows: int = 3) -> list[dict]:
+        """First rows of a finished job's CSV."""
+        path = job.get("csv_path")
+        if not path or job.get("status") != "done" or not Path(path).is_file():
+            return []
+        out = []
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            for i, r in enumerate(csv.DictReader(fh)):
+                if i >= rows:
+                    break
+                r.pop("_source_url", None)
+                out.append(r)
+        return out
+
     def wait(self, job_id: str, timeout: float = 60) -> dict:
         """For tests and scripts: block until the job leaves queued/running."""
         end = time.monotonic() + timeout
@@ -105,7 +130,9 @@ class JobManager:
         seen: set[str] = set()
         duplicates = 0
         delay = max(recipe.delay_s, self.s.min_delay_s)
-        self._update(job, status="running", started=_now(), file=self.s.display_path(out_file))
+        with self.lock:
+            self.busy.add(self._job_path(job["job_id"]))
+        self._update(job, status="running", started=_now(), file=self.s.display_path(out_file), csv_path=str(out_file))
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             with open(out_file, "w", newline="", encoding="utf-8-sig") as fh, open_fetcher(recipe.fetcher, recipe.fetch_options) as get:
@@ -165,10 +192,12 @@ class JobManager:
         finally:
             with self.lock:
                 self.running.discard(name)
+                self.busy.discard(self._job_path(job["job_id"]))
             try:
                 self.store.set_last_run(name, {k: job.get(k) for k in ("job_id", "status", "finished", "items", "pages", "file", "warnings", "error")})
             except Exception:  # noqa: BLE001 - a missing recipe file must not hide the job result
                 pass
+            self.tidy()
 
     # --- helpers --------------------------------------------------------------------------------
 

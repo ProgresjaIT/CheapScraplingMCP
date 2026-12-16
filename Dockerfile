@@ -6,7 +6,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
-    SCRAPING_DIR=/shared/scraping
+    SCRAPING_DIR=/shared/scraping \
+    SCRAPING_HOST_DIR=/home/ubuntu/shared/scraping
 
 WORKDIR /app
 COPY requirements.txt .

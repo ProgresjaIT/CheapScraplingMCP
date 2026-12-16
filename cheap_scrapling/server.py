@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import re
 import sys
+import time
 from typing import Any
 
 import anyio
@@ -18,7 +21,7 @@ from cheap_scrapling.scrape import NO_LIMIT, scrape_page
 from cheap_scrapling.skeleton import page_outline
 
 INSTRUCTIONS = """Cheap scraping: work out selectors once, then scrape without reading pages.
-Workflow: find_recipe(url) first. If a recipe fits, run_recipe(name) and poll job_status(job_id).
+Workflow: find_recipe(url) first. If a recipe fits, run_recipe(name), then job_status(job_id) (it waits for the job itself; do not sleep).
 Otherwise: inspect_page(url) -> write a recipe -> test_recipe(recipe) until rows look right -> save_recipe -> run_recipe.
 Data shown only after clicking an item (modal): inspect_page(url, fetcher="browser", click=item, css_selector="[role=dialog]"), then recipe.detail.
 Never paste page contents to the user; report the CSV path, row count and warnings.
@@ -38,6 +41,10 @@ RECIPE_DOC = (
     'Prefer selectors that survive redesigns: tags, roles, attributes, :has() (e.g. "div:has(> h4)", '
     '"a[href^=http]") over generated classes like sc-xYz/css-1abc.'
 )
+
+
+MAX_WAIT_S = 55  # below the usual 60 s tool-call timeouts of MCP clients
+RUN_NAME = re.compile(r"^\d{8}-\d{6}\.csv$")
 
 
 def _dump(obj: Any) -> str:
@@ -147,10 +154,48 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
     @mcp.tool(structured_output=False)
     @guard
-    async def job_status(job_id: str) -> str:
-        """Progress of a run: status (queued/running/done/failed), pages, items, CSV path, warnings, error."""
+    async def job_status(job_id: str, wait_s: int = 25) -> str:
+        """Status of a run: waits up to wait_s seconds (max 55) for it to finish, so do not sleep between calls.
+        Returns status (queued/running/done/failed), pages, items, CSV path, warnings, error and, when done,
+        3 sample rows. Call again while status is queued/running."""
+        deadline = time.monotonic() + min(max(int(wait_s), 0), MAX_WAIT_S)
         job = jobs.status(job_id)
-        return _dump({k: v for k, v in job.items() if v not in (None, [], "")})
+        while job["status"] in ("queued", "running") and time.monotonic() < deadline:
+            await anyio.sleep(1)
+            job = jobs.status(job_id)
+        out = {k: v for k, v in job.items() if v not in (None, [], "") and k != "csv_path"}
+        sample = jobs.sample(job)
+        if sample:
+            out["sample"] = _short_rows(sample)
+        return _dump(out)
+
+    @mcp.tool(structured_output=False)
+    @guard
+    async def preview_results(name: str, offset: int = 0, rows: int = 5, run: str | None = None) -> str:
+        """Rows of a recipe's CSV without opening files: offset (0 = first row), rows (max 50). run: a CSV file name
+        from an earlier run (default: latest.csv). Use it to show the user results; the files are not visible to you."""
+        folder = s.output_dir / check_name(name)
+        if run and not RUN_NAME.match(run):
+            raise RecipeError("run: nazwa pliku z uruchomienia, np. 20261216-125131.csv.")
+        path = folder / (run or "latest.csv")
+        if not path.is_file():
+            runs = sorted(f.name for f in folder.glob("*.csv")) if folder.is_dir() else []
+            raise RecipeError(f"Brak pliku {path.name} dla „{name}”." + (f" Dostępne: {runs}." if runs else " Przepis nie był jeszcze uruchamiany."))
+        offset, rows = max(0, int(offset)), min(max(1, int(rows)), 50)
+
+        def read():
+            picked, total = [], 0
+            with open(path, newline="", encoding="utf-8-sig") as fh:
+                for i, r in enumerate(csv.DictReader(fh)):
+                    total += 1
+                    if offset <= i < offset + rows:
+                        r.pop("_source_url", None)
+                        picked.append(r)
+            return picked, total
+
+        picked, total = await anyio.to_thread.run_sync(read)
+        return _dump({"file": s.display_path(path), "total_rows": total, "offset": offset,
+                      "rows": _short_rows(picked, n=len(picked))})
 
     @mcp.tool(structured_output=False)
     @guard
