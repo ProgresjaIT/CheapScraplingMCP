@@ -11,10 +11,10 @@ podsumowanie (liczba wierszy, ścieżka pliku, ostrzeżenia). Gdy wracasz do zna
 | Narzędzie | Co robi |
 |---|---|
 | `find_recipe(url)` | szuka zapisanego przepisu dla strony (ta sama domena, najlepiej pasująca ścieżka) |
-| `inspect_page(url, fetcher, css_selector?)` | skrócony szkielet strony: powtarzające się bloki z selektorami pól, linki „następna strona”; limit 4000 znaków |
+| `inspect_page(url, fetcher, css_selector?, click?)` | skrócony szkielet strony: powtarzające się bloki z selektorami pól, linki „następna strona”; z `click` najpierw klika element (np. kafelek) i pokazuje okienko, które się otworzyło; limit 4000 znaków |
 | `test_recipe(recipe, url?)` | uruchamia przepis na jednej stronie: 3 przykładowe wiersze, % pustych pól, następna strona |
 | `save_recipe(name, recipe)` | zapisuje przepis |
-| `run_recipe(name, max_pages?, start_urls?)` | startuje zbieranie w tle, zwraca `job_id` |
+| `run_recipe(name, max_pages?, start_urls?, max_items?)` | startuje zbieranie w tle, zwraca `job_id` |
 | `job_status(job_id)` | postęp, liczba wierszy, plik CSV, ostrzeżenia |
 | `list_recipes()` | wszystkie przepisy z ostatnim uruchomieniem |
 
@@ -45,8 +45,45 @@ Definicje narzędzi to ok. 1 tys. tokenów (pełny Scrapling MCP: ok. 3 tys.).
   `"@data-id"` atrybut samego bloku.
 - `fetcher`: `http` (domyślny, szybki, podszywa się pod przeglądarkę na poziomie TLS) albo `browser` (Chromium
   w trybie stealth: strony w JavaScripcie, ochrona przed botami).
+- `max_items`: zatrzymaj po tylu wierszach (np. 5 na test).
 - `fetch_options`: opcje Scraplinga, np. dla `browser`: `{"solve_cloudflare": true, "wait_selector": ".item",
   "disable_resources": true}`, dla `http`: `{"impersonate": "firefox", "proxy": "http://…"}`.
+
+## Dane widoczne dopiero po kliknięciu (`detail`)
+
+Na niektórych stronach (np. katalogi w React) kafelki nie są linkami, a szczegóły, jak adres www firmy,
+pokazują się w okienku po kliknięciu. Wtedy przepis z `fetcher: "browser"` dostaje sekcję `detail`:
+przeglądarka Scraplinga klika po kolei każdy element, czyta pola z okienka i zamyka je.
+
+```json
+{
+  "start_url": "https://catalogue.translogistica.pl/pl",
+  "fetcher": "browser",
+  "fetch_options": {"wait_selector": "h4"},
+  "item_selector": "div:has(> div.MuiBox-root)",
+  "fields": {"name": "h4"},
+  "detail": {
+    "container": "[role=dialog]",
+    "fields": {"url": "a[href^=http]@href"},
+    "close": "Escape"
+  },
+  "max_items": 5
+}
+```
+
+`click` (opcjonalnie) to selektor wewnątrz elementu, w który kliknąć (domyślnie cały element), `close` to
+`"Escape"` albo selektor przycisku zamykania, `wait_ms` i `timeout_ms` to czasy oczekiwania. Klikanie zajmuje
+ok. 1 s na element, więc duże katalogi zbierają się kilka minut w tle. `test_recipe` klika tylko 3 pierwsze.
+Selektory jak `div:has(> div.MuiBox-root)` muszą działać i w przeglądarce, i w parserze: zwykły CSS z `:has()`,
+bez rozszerzeń Playwrighta (`:text()`, `>>`).
+
+## Generowane klasy CSS
+
+Strony w React/Vue często mają klasy typu `sc-fbIUUY`, `eRZbPQ`, `css-z7mtfw`, które zmieniają się po każdej
+aktualizacji strony. `inspect_page` je pomija i proponuje selektory odporne na takie zmiany: tagi, role
+(`[role=dialog]`), atrybuty (`a[href^=http]`), stabilne klasy bibliotek (`MuiBox-root`) i `:has()`.
+Gdy nic innego nie pasuje, pokazuje klasę generowaną z dopiskiem, że może się zmienić. Jeśli strona jednak
+się zmieni, uruchomienie zgłosi 0 elementów albo puste pola, a agent poprawi przepis po jednym `inspect_page`.
 
 ## Pliki
 
@@ -87,6 +124,8 @@ Scrapowanie: używaj narzędzi cheap-scrapling.
 3. Nie przepisuj użytkownikowi treści stron. Podaj liczbę wierszy, ścieżkę CSV i ostrzeżenia.
 4. Ostrzeżenie o pustych polach albo 0 elementów oznacza, że strona się zmieniła: inspect_page i popraw przepis (save_recipe z overwrite=true).
 5. fetcher "browser" tylko gdy "http" nie wystarcza (JavaScript, blokada 403/429/503).
+6. Gdy dane (np. www firmy) pokazują się dopiero po kliknięciu elementu: inspect_page z click i css_selector="[role=dialog]", potem przepis z sekcją detail.
+7. Unikaj generowanych klas (sc-…, css-…, eRZbPQ): używaj tagów, ról, atrybutów i :has().
 ```
 
 ## Rozwój lokalny
@@ -94,7 +133,8 @@ Scrapowanie: używaj narzędzi cheap-scrapling.
 ```bash
 python -m venv venv && venv/Scripts/pip install -r requirements-dev.txt   # Windows: venv\Scripts\...
 cp .env.example .env
-python -m pytest            # testy na lokalnym serwerze HTTP, bez internetu
+python -m pytest            # testy na lokalnym serwerze HTTP, bez internetu; testy klikania potrzebują
+                            # lokalnego Chrome (inaczej są pomijane)
 python app.py               # serwer MCP na stdio
 python app.py --http        # albo streamable HTTP
 ```

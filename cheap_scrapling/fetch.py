@@ -15,26 +15,27 @@ Getter = Callable[[str], Any]
 
 @contextmanager
 def open_fetcher(fetcher: str, options: dict | None = None) -> Iterator[Getter]:
-    """Yields get(url) -> Scrapling Response. One session for all pages: cookies and the browser are reused."""
+    """Yields get(url, page_action=None) -> Scrapling Response. One session for all pages: cookies and the browser
+    are reused. page_action(page) runs in the browser after the page loads (ignored for http)."""
     options = dict(options or {})
     if fetcher == "http":
         from scrapling.fetchers import FetcherSession
 
         per_request = {k: options.pop(k) for k in list(options) if k in HTTP_REQUEST_OPTIONS}
         with FetcherSession(**{**HTTP_DEFAULTS, **options}) as session:
-            yield lambda url: session.get(url, **per_request)
+            yield lambda url, page_action=None: session.get(url, **per_request)
     elif fetcher == "browser":
         from scrapling.fetchers import StealthySession
 
         with StealthySession(**{**BROWSER_DEFAULTS, **options}) as session:
-            yield lambda url: session.fetch(url)
+            yield lambda url, page_action=None: session.fetch(url, page_action=page_action) if page_action else session.fetch(url)
     else:
         raise ValueError(f"Nieznany fetcher: {fetcher}")
 
 
-def fetch_one(url: str, fetcher: str = "http", options: dict | None = None) -> Any:
+def fetch_one(url: str, fetcher: str = "http", options: dict | None = None, page_action: Callable | None = None) -> Any:
     with open_fetcher(fetcher, options) as get:
-        return get(url)
+        return get(url, page_action)
 
 
 def status_of(page: Any) -> int:

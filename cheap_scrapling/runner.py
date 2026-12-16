@@ -15,9 +15,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cheap_scrapling.config import Settings
-from cheap_scrapling.extract import extract_items, next_page_url
+from cheap_scrapling.extract import next_page_url
 from cheap_scrapling.fetch import blocked_hint, open_fetcher, status_of
 from cheap_scrapling.recipes import Recipe, RecipeError, RecipeStore
+from cheap_scrapling.scrape import NO_LIMIT, scrape_page
 
 EMPTY_WARN = 0.5  # warn when a field is empty in more than half the rows
 
@@ -51,10 +52,13 @@ class JobManager:
 
     # --- public API -----------------------------------------------------------------------------
 
-    def start(self, name: str, max_pages: int | None = None, start_urls: list[str] | None = None) -> dict:
+    def start(self, name: str, max_pages: int | None = None, start_urls: list[str] | None = None,
+              max_items: int | None = None) -> dict:
         recipe = self.store.get(name)
         if start_urls:
             recipe = _with(recipe, start_urls=start_urls)
+        if max_items:
+            recipe = _with(recipe, max_items=max(1, int(max_items)))
         pages = min(max_pages or recipe.max_pages, self.s.max_pages_limit)
         with self.lock:
             if name in self.running:
@@ -95,8 +99,9 @@ class JobManager:
         stamp = job["job_id"][:15]
         out_dir = self.s.output_dir / name
         out_file = out_dir / f"{stamp}.csv"
-        columns = list(recipe.fields) + ["_source_url"]
-        empties = dict.fromkeys(recipe.fields, 0)
+        columns = recipe.columns + ["_source_url"]
+        empties = dict.fromkeys(recipe.columns, 0)
+        detail_failed, detail_errors = 0, []
         seen: set[str] = set()
         duplicates = 0
         delay = max(recipe.delay_s, self.s.min_delay_s)
@@ -109,14 +114,16 @@ class JobManager:
                 pages = 0
                 for start in recipe.start_urls:
                     url, visited = start, set()
-                    while url and pages < max_pages and url not in visited:
+                    while url and pages < max_pages and url not in visited and self._left(job, recipe) > 0:
                         visited.add(url)
                         if pages:
                             time.sleep(delay)
-                        page = get(url)
+                        res = scrape_page(get, url, recipe, self._left(job, recipe))
+                        page, rows = res.page, res.rows
+                        detail_failed += res.detail_failed
+                        detail_errors += res.detail_errors
                         pages += 1
                         status = status_of(page)
-                        rows = extract_items(page, recipe)
                         if not rows:
                             msg = f"Strona {url}: 0 elementów dla item_selector (status {status}).{blocked_hint(status, recipe.fetcher)}"
                             if job["items"] == 0 and url == start and start == recipe.start_urls[0]:
@@ -137,8 +144,11 @@ class JobManager:
                         fh.flush()
                         self._update(job, pages=pages)
                         url = next_page_url(page, recipe.next_page_selector)
-                if pages >= max_pages and url:
+                if pages >= max_pages and url and self._left(job, recipe) > 0:
                     self._warn(job, f"Zatrzymano na limicie max_pages={max_pages}; są kolejne strony.")
+            if detail_failed:
+                self._warn(job, f"Okienko szczegółów nie otworzyło się dla {detail_failed} elementów (puste pola detail). "
+                                f"Przykład: {detail_errors[0] if detail_errors else '-'}")
             items = job["items"]
             if items:
                 for k, n in empties.items():
@@ -161,6 +171,10 @@ class JobManager:
                 pass
 
     # --- helpers --------------------------------------------------------------------------------
+
+    @staticmethod
+    def _left(job: dict, recipe: Recipe) -> int:
+        return (recipe.max_items - job["items"]) if recipe.max_items else NO_LIMIT
 
     def _warn(self, job: dict, msg: str) -> None:
         if len(job["warnings"]) < 10:

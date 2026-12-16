@@ -56,6 +56,24 @@ class FieldSpec:
 
 
 @dataclass
+class DetailSpec:
+    """Browser only: click every item, read fields from the window/panel that opens, close it."""
+    container: str  # CSS of the window that appears after the click, e.g. "[role=dialog]"
+    fields: dict[str, FieldSpec]
+    click: str = ""  # CSS inside the item to click; "" clicks the item itself
+    close: str = "Escape"  # "Escape" or CSS of the close button
+    wait_ms: int = 300  # pause after the window appears (content still loading)
+    timeout_ms: int = 5000
+
+    def to_dict(self) -> dict:
+        d = {"container": self.container, "fields": {k: v.to_dict() for k, v in self.fields.items()}}
+        for k, default in (("click", ""), ("close", "Escape"), ("wait_ms", 300), ("timeout_ms", 5000)):
+            if getattr(self, k) != default:
+                d[k] = getattr(self, k)
+        return d
+
+
+@dataclass
 class Recipe:
     start_urls: list[str]
     item_selector: str
@@ -68,10 +86,17 @@ class Recipe:
     dedupe_key: str | None = None
     description: str = ""
     match: list[str] = field(default_factory=list)  # extra URL prefixes this recipe applies to
+    detail: DetailSpec | None = None
+    max_items: int | None = None
+
+    @property
+    def columns(self) -> list[str]:
+        return list(self.fields) + (list(self.detail.fields) if self.detail else [])
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d["fields"] = {k: v.to_dict() for k, v in self.fields.items()}
+        d["detail"] = self.detail.to_dict() if self.detail else None
         return {k: v for k, v in d.items() if v not in (None, "", [], {})}
 
 
@@ -146,16 +171,20 @@ def parse_recipe(data: Any) -> Recipe:
     if bad:
         raise RecipeError(f"Niedozwolone fetch_options dla fetcher={fetcher}: {sorted(bad)}. Dozwolone: {sorted(ALLOWED_OPTIONS[fetcher])}.")
 
+    detail = _parse_detail(data.get("detail"), fetcher, fields)
     dedupe = data.get("dedupe_key") or None
-    if dedupe and dedupe not in fields:
+    if dedupe and dedupe not in fields and not (detail and dedupe in detail.fields):
         raise RecipeError(f"dedupe_key „{dedupe}” musi być nazwą jednego z pól.")
     try:
         max_pages = int(data.get("max_pages", 20))
         delay = float(data.get("delay_s", 1.0))
+        max_items = int(data["max_items"]) if data.get("max_items") else None
     except (TypeError, ValueError):
         raise RecipeError("max_pages musi być liczbą całkowitą, a delay_s liczbą.") from None
     if max_pages < 1:
         raise RecipeError("max_pages musi być >= 1.")
+    if max_items is not None and max_items < 1:
+        raise RecipeError("max_items musi być >= 1.")
     nxt = data.get("next_page_selector") or None
     match = data.get("match") or []
     if isinstance(match, str):
@@ -164,7 +193,36 @@ def parse_recipe(data: Any) -> Recipe:
         start_urls=starts, item_selector=item.strip(), fields=fields, next_page_selector=nxt, fetcher=fetcher,
         fetch_options=options, max_pages=max_pages, delay_s=delay, dedupe_key=dedupe,
         description=str(data.get("description", "")), match=[_check_url(m) for m in match],
+        detail=detail, max_items=max_items,
     )
+
+
+def _parse_detail(raw: Any, fetcher: str, item_fields: dict) -> DetailSpec | None:
+    if not raw:
+        return None
+    if fetcher != "browser":
+        raise RecipeError("detail (klikanie w elementy) działa tylko z fetcher=\"browser\".")
+    if not isinstance(raw, dict):
+        raise RecipeError("detail musi być obiektem {container, fields, click?, close?, wait_ms?, timeout_ms?}.")
+    unknown = set(raw) - {"container", "fields", "click", "close", "wait_ms", "timeout_ms"}
+    if unknown:
+        raise RecipeError(f"detail: nieznane klucze {sorted(unknown)}.")
+    container = raw.get("container")
+    if not isinstance(container, str) or not container.strip():
+        raise RecipeError("detail.container: podaj selektor CSS okienka, które pojawia się po kliknięciu, np. \"[role=dialog]\".")
+    fields = raw.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise RecipeError("detail.fields: podaj pola do odczytania z okienka, np. {\"url\": \"a[href^=http]@href\"}.")
+    parsed = {str(k): _parse_field(str(k), v) for k, v in fields.items()}
+    clash = set(parsed) & set(item_fields)
+    if clash:
+        raise RecipeError(f"detail.fields i fields mają te same nazwy: {sorted(clash)}.")
+    try:
+        wait_ms, timeout_ms = int(raw.get("wait_ms", 300)), int(raw.get("timeout_ms", 5000))
+    except (TypeError, ValueError):
+        raise RecipeError("detail.wait_ms i detail.timeout_ms muszą być liczbami (ms).") from None
+    return DetailSpec(container.strip(), parsed, str(raw.get("click") or "").strip(),
+                      str(raw.get("close") or "Escape").strip(), max(0, wait_ms), max(500, timeout_ms))
 
 
 def check_name(name: str) -> str:
@@ -235,7 +293,8 @@ class RecipeStore:
         doc = self._read(name)
         r, meta = doc["recipe"], doc.get("meta", {})
         out = {"name": name, "description": r.get("description", ""), "start_urls": r.get("start_urls", []),
-               "fields": list(r.get("fields", {})), "fetcher": r.get("fetcher", "http")}
+               "fields": list(r.get("fields", {})) + list((r.get("detail") or {}).get("fields", {})),
+               "fetcher": r.get("fetcher", "http")}
         lr = meta.get("last_run")
         if lr:
             out["last_run"] = {k: lr[k] for k in ("finished", "status", "items", "file", "warnings") if lr.get(k)}

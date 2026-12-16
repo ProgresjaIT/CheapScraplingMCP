@@ -19,12 +19,22 @@ CHROME_TAGS = {"nav", "header", "footer", "aside"}
 CHROME_WORDS = re.compile(r"nav|menu|footer|header|breadcrumb|cookie|sidebar|newsletter|social", re.I)
 CSS_IDENT = re.compile(r"^-?[_a-zA-Z][_a-zA-Z0-9-]{0,40}$")
 HASHED = re.compile(r"\d{3,}|^(css|sc|jsx|svelte|emotion)-|__[a-zA-Z0-9]{5,}$")
+# styled-components / CSS-in-JS hashes such as eRZbPQ, iPIfgO, jqUtEl: short, no separators, several capitals
+STYLED_HASH = re.compile(r"^(?=[A-Za-z]{4,8}$)(?=(?:[^A-Z]*[A-Z]){2})[a-z]")
+
+
+def _is_generated(c: str) -> bool:
+    return bool(HASHED.search(c) or STYLED_HASH.match(c))
 NEXT_WORDS = re.compile(r"^(next|następn\w*|dalej|więcej|›|»|>|→|load more|show more|pokaż więcej)\b", re.I)
 ATTRS = ("href", "src", "title", "alt", "datetime", "content", "value", "aria-label")
 
 
 def _classes(el) -> list[str]:
-    return [c for c in (el.get("class") or "").split() if CSS_IDENT.match(c) and not HASHED.search(c)]
+    raw = (el.get("class") or "").split()
+    # styled-components put a hash next to its sc- class (sc-fbIUUY iTgpgq): treat plain words beside it as hashes too
+    css_in_js = any(c.startswith(("sc-", "css-", "jsx-", "emotion-")) for c in raw)
+    return [c for c in raw if CSS_IDENT.match(c) and not _is_generated(c)
+            and not (css_in_js and re.fullmatch(r"[A-Za-z]{4,10}", c) and c != c.lower())]
 
 
 def sig(el) -> str:
@@ -60,19 +70,44 @@ def _count(root, selector: str) -> int:
         return -1
 
 
-def _item_selector(root, parent, s: str, n_local: int) -> str:
-    """The shortest selector that finds these items without dragging in unrelated elements."""
-    if _count(root, s) <= n_local * 1.5:
-        return s
-    if parent.get("id") and CSS_IDENT.match(parent.get("id")) and not HASHED.search(parent.get("id")):
-        return f"#{parent.get('id')} > {s}"
+def _generated_class(el) -> str | None:
+    for c in (el.get("class") or "").split():
+        if CSS_IDENT.match(c) and _is_generated(c):
+            return c
+    return None
+
+
+def _structural(member) -> list[str]:
+    """Selectors built from what is inside the item (tags, stable classes), not from generated class names."""
+    out = []
+    for c in _elements(member)[:6]:
+        out.append(f"{member.tag}:has(> {sig(c)})")
+        for g in _elements(c)[:4]:
+            out.append(f"{member.tag}:has(> {sig(c)} > {sig(g)})")
+    return out
+
+
+def _item_selector(root, parent, s: str, n_local: int, member) -> tuple[str, bool]:
+    """The shortest selector that finds these items without dragging in unrelated elements.
+    Returns (selector, uses_generated_class). Stable options first: generated classes change on redeploys."""
+    fits = lambda sel: 0 < _count(root, sel) <= n_local * 1.5  # noqa: E731
+    if fits(s):
+        return s, False
+    if parent.get("id") and CSS_IDENT.match(parent.get("id")) and not _is_generated(parent.get("id")):
+        return f"#{parent.get('id')} > {s}", False
     ps = sig(parent)
-    if "." in ps:
-        return f"{ps} > {s}"
+    if "." in ps and fits(f"{ps} > {s}"):
+        return f"{ps} > {s}", False
+    exact = [c for c in _structural(member) if _count(root, c) == n_local]
+    if exact:
+        return min(exact, key=len), False
     gp = parent.getparent()
-    if gp is not None and "." in sig(gp):
-        return f"{sig(gp)} > {ps} > {s}"
-    return s
+    if gp is not None and "." in sig(gp) and fits(f"{sig(gp)} > {ps} > {s}"):
+        return f"{sig(gp)} > {ps} > {s}", False
+    gen = _generated_class(member)
+    if gen and fits(f"{member.tag}.{gen}"):
+        return f"{member.tag}.{gen}", True
+    return s, False
 
 
 def _relative(member, d) -> str:
@@ -129,10 +164,11 @@ def find_groups(root) -> list[dict]:
                 score *= 0.15
             if leaves <= 1:
                 score *= 0.5
-            sel = _item_selector(root, parent, s, n)
+            sel, generated = _item_selector(root, parent, s, n, members[0])
             g = groups.get(sel)
             if g is None or score > g["score"]:
-                groups[sel] = {"selector": sel, "score": score, "first": members[0], "local": n}
+                groups[sel] = {"selector": sel, "score": score, "first": members[0], "local": n, "generated": generated,
+                               "has_links": bool(members[0].xpath(".//a[@href]")) or members[0].tag == "a"}
     out = sorted(groups.values(), key=lambda g: -g["score"])
     for g in out:
         g["count"] = _count(root, g["selector"])
@@ -199,9 +235,13 @@ def page_outline(page: Any, url: str, status: int, fetcher: str, css_selector: s
     if not groups:
         lines.append("  (brak; podaj css_selector obszaru, który cię interesuje)")
     for i, g in enumerate(groups[:5], 1):
-        lines.append(f"{i}. {g['selector']}  ×{g['count']}")
+        note = "  (klasa generowana, może się zmienić)" if g["generated"] else ""
+        lines.append(f"{i}. {g['selector']}  ×{g['count']}{note}")
         if i <= 3:
             lines += _outline(g["first"], 14)
+    if groups and not groups[0]["has_links"]:
+        lines.append(f"Bloki nr 1 nie mają linków: szczegóły mogą otwierać się po kliknięciu. Sprawdź: inspect_page(url, "
+                     f"fetcher=\"browser\", click=\"{groups[0]['selector']}\", css_selector=\"[role=dialog]\"), potem recipe.detail.")
     pages = find_pagination(root)
     lines.append("Następna strona (kandydaci na next_page_selector): " + ("; ".join(f"{s} → {h}" for s, h in pages) if pages else "nie znaleziono"))
     return _cap("\n".join(lines), max_chars)

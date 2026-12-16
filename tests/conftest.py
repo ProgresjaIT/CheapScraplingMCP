@@ -35,6 +35,7 @@ def site(tmp_path_factory):
     (shop / "page-2.html").write_text(page(2, list(range(6, 11)), False), encoding="utf-8")
     (shop / "page-3.html").write_text(page(3, [10, 11, 12], True), encoding="utf-8")  # 10 repeats: dedupe
     (shop / "empty.html").write_text("<html><body><p>Nic tu nie ma</p></body></html>", encoding="utf-8")
+    (shop / "catalog.html").write_text(CATALOG_JS, encoding="utf-8")
     handler = partial(SimpleHTTPRequestHandler, directory=str(root))
     handler.log_message = lambda *a, **k: None
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -57,3 +58,30 @@ RECIPE = {
     "dedupe_key": "url",
     "delay_s": 0,
 }
+
+
+# A JavaScript catalogue like catalogue.translogistica.pl: generated class names, tiles without links,
+# the company website shown only in a dialog after a click.
+EXHIBITORS = [("Adar", "https://adar.pl"), ("Ad Rem Group", "https://adrem.pl"), ("360 PAY", "https://360pay.pl"),
+              ("Bez strony", ""), ("Alegre", "https://alegre.pl")]
+TILE = ('<div class="sc-fbIUUY eRZbPQ"><div class="MuiBox-root css-0"><img alt="{n}">'
+        '<h4 class="sc-dvXWSs iPIfgO">{n}</h4><p class="css-z7mtfw">Stoisko: P1</p></div></div>')
+CATALOG_STATIC = ('<html><head><title>Katalog</title></head><body><div id="root"><div class="sc-jffFOs iTgpgq">'
+                  + "".join(TILE.format(n=n) for n, _ in EXHIBITORS) + "</div></div></body></html>")
+CATALOG_JS = """<html><head><title>Katalog</title></head><body><div id="root"></div><script>
+const data = %s;
+const grid = document.createElement('div'); grid.className = 'sc-jffFOs iTgpgq';
+for (const [n, w] of data) {
+  const t = document.createElement('div'); t.className = 'sc-fbIUUY eRZbPQ';
+  t.innerHTML = '<div class="MuiBox-root css-0"><img alt="' + n + '"><h4 class="sc-dvXWSs iPIfgO">' + n + '</h4><p class="css-z7mtfw">Stoisko: P1</p></div>';
+  t.onclick = () => setTimeout(() => {
+    const m = document.createElement('div'); m.className = 'MuiDialog-root MuiModal-root css-1egf66k';
+    m.innerHTML = '<div role="dialog"><h2>' + n + '</h2>' + (w ? '<a href="' + w + '" target="_blank">' + w + '</a>' : '') + '</div>';
+    document.body.appendChild(m);
+    const h = e => { if (e.key === 'Escape') { m.remove(); document.removeEventListener('keydown', h); } };
+    document.addEventListener('keydown', h);
+  }, 150);
+  grid.appendChild(t);
+}
+setTimeout(() => document.getElementById('root').appendChild(grid), 300);
+</script></body></html>""" % __import__("json").dumps(EXHIBITORS)
