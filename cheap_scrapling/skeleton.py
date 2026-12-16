@@ -1,0 +1,211 @@
+"""A compact outline of a page, so an AI can pick selectors without reading the whole HTML.
+
+It looks for blocks repeated under one parent (product cards, table rows, listings), shows the
+first one field by field with a CSS selector for each, and lists likely "next page" links.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from typing import Any
+
+from lxml import html as lhtml
+from lxml.etree import ParserError
+
+SKIP = {"script", "style", "noscript", "svg", "iframe", "template", "link", "meta", "head", "path", "br", "hr",
+        "option", "source", "picture", "use", "symbol", "defs", "g"}
+CHROME_TAGS = {"nav", "header", "footer", "aside"}
+CHROME_WORDS = re.compile(r"nav|menu|footer|header|breadcrumb|cookie|sidebar|newsletter|social", re.I)
+CSS_IDENT = re.compile(r"^-?[_a-zA-Z][_a-zA-Z0-9-]{0,40}$")
+HASHED = re.compile(r"\d{3,}|^(css|sc|jsx|svelte|emotion)-|__[a-zA-Z0-9]{5,}$")
+NEXT_WORDS = re.compile(r"^(next|następn\w*|dalej|więcej|›|»|>|→|load more|show more|pokaż więcej)\b", re.I)
+ATTRS = ("href", "src", "title", "alt", "datetime", "content", "value", "aria-label")
+
+
+def _classes(el) -> list[str]:
+    return [c for c in (el.get("class") or "").split() if CSS_IDENT.match(c) and not HASHED.search(c)]
+
+
+def sig(el) -> str:
+    """tag.class1.class2 (at most 2 stable classes)."""
+    return el.tag + "".join("." + c for c in _classes(el)[:2])
+
+
+def _text(el, limit: int = 70) -> str:
+    t = " ".join(" ".join(el.itertext()).split())
+    return t if len(t) <= limit else t[: limit - 1] + "…"
+
+
+def _short(v: str, limit: int = 50) -> str:
+    v = " ".join(v.split())
+    return v if len(v) <= limit else v[: limit - 1] + "…"
+
+
+def _in_chrome(el) -> bool:
+    for a in el.iterancestors():
+        if a.tag in CHROME_TAGS or CHROME_WORDS.search((a.get("class") or "") + " " + (a.get("id") or "")):
+            return True
+    return False
+
+
+def _elements(parent):
+    return [c for c in parent if isinstance(c.tag, str) and c.tag not in SKIP]
+
+
+def _count(root, selector: str) -> int:
+    try:
+        return len(root.cssselect(selector))
+    except Exception:  # selector the cssselect translator does not support
+        return -1
+
+
+def _item_selector(root, parent, s: str, n_local: int) -> str:
+    """The shortest selector that finds these items without dragging in unrelated elements."""
+    if _count(root, s) <= n_local * 1.5:
+        return s
+    if parent.get("id") and CSS_IDENT.match(parent.get("id")) and not HASHED.search(parent.get("id")):
+        return f"#{parent.get('id')} > {s}"
+    ps = sig(parent)
+    if "." in ps:
+        return f"{ps} > {s}"
+    gp = parent.getparent()
+    if gp is not None and "." in sig(gp):
+        return f"{sig(gp)} > {ps} > {s}"
+    return s
+
+
+def _relative(member, d) -> str:
+    """Selector of d relative to the item: its own tag.class, plus ancestors until it is unambiguous."""
+    parts, el = [], d
+    while el is not None and el is not member and len(parts) < 3:
+        parts.insert(0, sig(el))
+        sel = " ".join(parts)
+        if _count(member, sel) == 1:
+            return sel
+        el = el.getparent()
+    return " ".join(parts)
+
+
+def _outline(member, max_lines: int) -> list[str]:
+    lines = []
+    for d in member.iter():
+        if not isinstance(d.tag, str) or d.tag in SKIP:
+            continue
+        has_child_text = any(isinstance(c.tag, str) and c.tag not in SKIP and _text(c) for c in d)
+        text = _text(d) if not has_child_text else _short(d.text or "", 70)
+        attrs = {a: d.get(a) for a in ATTRS if d.get(a)}
+        attrs.update([(k, v) for k, v in d.attrib.items() if k.startswith("data-") and v][:2])
+        if not text and not attrs:
+            continue
+        rel = "(item)" if d is member else _relative(member, d)
+        n = _count(member, rel) if d is not member else 1
+        a = " ".join(f'{k}="{_short(v)}"' for k, v in attrs.items())
+        lines.append(f"   {rel}{f' ×{n}' if n > 1 else ''}{f' [{a}]' if a else ''}{f' {text!r}' if text else ''}")
+        if len(lines) >= max_lines:
+            lines.append("   …")
+            break
+    return lines
+
+
+def find_groups(root) -> list[dict]:
+    groups: dict[str, dict] = {}
+    for parent in root.iter():
+        if not isinstance(parent.tag, str) or parent.tag in SKIP:
+            continue
+        kids = _elements(parent)
+        if len(kids) < 3:
+            continue
+        for s, n in Counter(sig(k) for k in kids).items():
+            if n < 3:
+                continue
+            members = [k for k in kids if sig(k) == s]
+            avg = sum(len(_text(m, 10_000)) for m in members) / n
+            if avg < 3:
+                continue
+            leaves = sum(1 for d in members[0].iter() if isinstance(d.tag, str) and d.tag not in SKIP and (d.get("href") or d.get("src") or (d.text or "").strip()))
+            score = n * min(avg, 300) ** 0.5 * (1 + min(leaves, 8))
+            if _in_chrome(members[0]) or parent.tag in CHROME_TAGS:
+                score *= 0.15
+            if leaves <= 1:
+                score *= 0.5
+            sel = _item_selector(root, parent, s, n)
+            g = groups.get(sel)
+            if g is None or score > g["score"]:
+                groups[sel] = {"selector": sel, "score": score, "first": members[0], "local": n}
+    out = sorted(groups.values(), key=lambda g: -g["score"])
+    for g in out:
+        g["count"] = _count(root, g["selector"])
+    return out
+
+
+def find_pagination(root) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for a in root.iter("a"):
+        href = a.get("href") or ""
+        if not href or href.startswith(("javascript:", "#")):
+            continue
+        rel = (a.get("rel") or "").lower()
+        label = _text(a, 40) or (a.get("aria-label") or a.get("title") or "")
+        marks = " ".join([a.get("class") or "", a.get("id") or "", (a.getparent().get("class") or "") if a.getparent() is not None else ""])
+        if "prev" in marks.lower() or "prev" in label.lower():
+            continue
+        if "next" in rel or NEXT_WORDS.match(label.strip()) or re.search(r"\bnext\b", marks, re.I):
+            if _classes(a):
+                sel = sig(a)
+            elif a.getparent() is not None and _classes(a.getparent()):
+                sel = f"{sig(a.getparent())} > a"
+            elif "next" in rel:
+                sel = 'a[rel~="next"]'
+            else:
+                sel = f"a (tekst {label!r})"
+            if all(sel != s for s, _ in found):
+                found.append((sel, href))
+        if len(found) >= 3:
+            break
+    numbered = [a.get("href") for a in root.iter("a") if _text(a, 5) in ("2", "3") and a.get("href")]
+    if numbered and not found:
+        found.append(("(paginacja numeryczna, brak linku 'dalej')", " , ".join(numbered[:2])))
+    return found
+
+
+def page_outline(page: Any, url: str, status: int, fetcher: str, css_selector: str | None = None,
+                 max_chars: int = 4000) -> str:
+    try:
+        root = lhtml.fromstring(page.html_content)
+    except (ParserError, ValueError):
+        return f"URL {url} | status {status} | pusta lub nieczytelna odpowiedź."
+    title = _short(" ".join(root.xpath("//title//text()")), 80)
+    head = [f"URL {url} | status {status} | fetcher {fetcher} | tytuł: {title or '-'}"]
+
+    if css_selector:
+        try:
+            els = root.cssselect(css_selector)
+        except Exception as e:
+            return "\n".join(head + [f"Nieprawidłowy css_selector: {e}"])
+        if not els:
+            return "\n".join(head + [f"css_selector {css_selector!r}: brak dopasowań."])
+        body = [f"css_selector {css_selector!r}: {len(els)} dopasowań, zarys pierwszego:"] + _outline(els[0], 40)
+        return _cap("\n".join(head + body), max_chars)
+
+    body_text = " ".join(" ".join(root.xpath("//body//text()[not(ancestor::script) and not(ancestor::style)]")).split())
+    if len(body_text) < 300 and len(root.xpath("//script")) > 3:
+        head.append("Uwaga: prawie brak tekstu, a dużo skryptów; strona pewnie renderuje się w JS: użyj fetcher=\"browser\".")
+    if status >= 400:
+        head.append(f"Uwaga: status {status}; strona mogła zablokować zapytanie.")
+
+    groups = find_groups(root)
+    lines = head + ["Powtarzające się bloki (kandydaci na item_selector, selektory pól względem bloku):"]
+    if not groups:
+        lines.append("  (brak; podaj css_selector obszaru, który cię interesuje)")
+    for i, g in enumerate(groups[:5], 1):
+        lines.append(f"{i}. {g['selector']}  ×{g['count']}")
+        if i <= 3:
+            lines += _outline(g["first"], 14)
+    pages = find_pagination(root)
+    lines.append("Następna strona (kandydaci na next_page_selector): " + ("; ".join(f"{s} → {h}" for s, h in pages) if pages else "nie znaleziono"))
+    return _cap("\n".join(lines), max_chars)
+
+
+def _cap(text: str, max_chars: int) -> str:
+    return text if len(text) <= max_chars else text[: max_chars - 40].rsplit("\n", 1)[0] + "\n… (ucięto, zawęź css_selector)"

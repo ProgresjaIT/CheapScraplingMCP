@@ -1,0 +1,267 @@
+"""Recipes: the selectors an AI works out once, stored as JSON and run later without AI."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
+FETCHERS = ("http", "browser")
+
+# Options passed through to Scrapling, per fetcher. Callables, file paths and other risky knobs are left out.
+HTTP_SESSION_OPTIONS = {
+    "impersonate", "stealthy_headers", "proxy", "proxy_auth", "timeout", "headers", "retries", "retry_delay",
+    "follow_redirects", "max_redirects", "verify", "http3",
+}
+HTTP_REQUEST_OPTIONS = {"params", "cookies", "auth"}
+BROWSER_OPTIONS = {
+    "headless", "disable_resources", "network_idle", "load_dom", "pierce_shadow", "wait_selector",
+    "wait_selector_state", "cookies", "google_search", "wait", "timezone_id", "proxy", "extra_headers", "timeout",
+    "locale", "useragent", "blocked_domains", "block_ads", "retries", "retry_delay", "dns_over_https",
+    "solve_cloudflare", "hide_canvas", "block_webrtc", "allow_webgl", "additional_args",
+}
+ALLOWED_OPTIONS = {"http": HTTP_SESSION_OPTIONS | HTTP_REQUEST_OPTIONS, "browser": BROWSER_OPTIONS}
+
+TEXT = "text"
+
+
+class RecipeError(ValueError):
+    pass
+
+
+@dataclass
+class FieldSpec:
+    selector: str  # CSS relative to the item; "" means the item element itself
+    attr: str = TEXT  # "text", "html" or an attribute name such as "href"
+    absolute: bool = False  # resolve a relative URL against the page URL
+    all: bool = False  # join every match with " | " instead of taking the first
+    regex: str | None = None  # keep group 1 (or the whole match) of the first match
+
+    def to_dict(self) -> dict:
+        d = {"selector": self.selector}
+        if self.attr != TEXT:
+            d["attr"] = self.attr
+        for k in ("absolute", "all"):
+            if getattr(self, k):
+                d[k] = True
+        if self.regex:
+            d["regex"] = self.regex
+        return d
+
+
+@dataclass
+class Recipe:
+    start_urls: list[str]
+    item_selector: str
+    fields: dict[str, FieldSpec]
+    next_page_selector: str | None = None
+    fetcher: str = "http"
+    fetch_options: dict[str, Any] = field(default_factory=dict)
+    max_pages: int = 20
+    delay_s: float = 1.0
+    dedupe_key: str | None = None
+    description: str = ""
+    match: list[str] = field(default_factory=list)  # extra URL prefixes this recipe applies to
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["fields"] = {k: v.to_dict() for k, v in self.fields.items()}
+        return {k: v for k, v in d.items() if v not in (None, "", [], {})}
+
+
+def _parse_field(name: str, spec: Any) -> FieldSpec:
+    """A field is a dict, or shorthand: "h3 a" (text), "h3 a@href" (attribute), "@href" (attribute of the item)."""
+    if isinstance(spec, str):
+        sel, sep, attr = spec.rpartition("@") if "@" in spec else (spec, "", "")
+        if sep and re.fullmatch(r"[A-Za-z_:][-A-Za-z0-9_:.]*", attr):
+            return FieldSpec(sel.strip(), attr, absolute=attr in ("href", "src"))
+        return FieldSpec(spec.strip())
+    if not isinstance(spec, dict) or not isinstance(spec.get("selector", ""), str):
+        raise RecipeError(f"Pole „{name}”: oczekiwano tekstu (selektor) albo obiektu {{selector, attr?, absolute?, all?, regex?}}.")
+    unknown = set(spec) - {"selector", "attr", "absolute", "all", "regex"}
+    if unknown:
+        raise RecipeError(f"Pole „{name}”: nieznane klucze {sorted(unknown)}.")
+    f = FieldSpec(
+        selector=spec.get("selector", "").strip(),
+        attr=str(spec.get("attr") or TEXT),
+        absolute=bool(spec.get("absolute", False)),
+        all=bool(spec.get("all", False)),
+        regex=spec.get("regex") or None,
+    )
+    if f.regex:
+        try:
+            re.compile(f.regex)
+        except re.error as e:
+            raise RecipeError(f"Pole „{name}”: nieprawidłowy regex ({e}).") from None
+    return f
+
+
+def _check_url(url: Any) -> str:
+    if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc:
+        raise RecipeError(f"Nieprawidłowy adres: {url!r} (oczekiwano http:// lub https://).")
+    return url
+
+
+def parse_recipe(data: Any) -> Recipe:
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except json.JSONDecodeError as e:
+            raise RecipeError(f"Przepis nie jest poprawnym JSON-em: {e}") from None
+    if not isinstance(data, dict):
+        raise RecipeError("Przepis musi być obiektem JSON.")
+    known = {f for f in Recipe.__dataclass_fields__} | {"start_url"}
+    unknown = set(data) - known
+    if unknown:
+        raise RecipeError(f"Nieznane klucze przepisu: {sorted(unknown)}. Dozwolone: {sorted(known)}.")
+
+    starts = data.get("start_urls") or ([data["start_url"]] if data.get("start_url") else [])
+    if isinstance(starts, str):
+        starts = [starts]
+    if not starts:
+        raise RecipeError("Brak start_url / start_urls.")
+    starts = [_check_url(u) for u in starts]
+
+    item = data.get("item_selector")
+    if not isinstance(item, str) or not item.strip():
+        raise RecipeError("Brak item_selector (selektor CSS powtarzającego się elementu, np. 'article.product').")
+    raw_fields = data.get("fields")
+    if not isinstance(raw_fields, dict) or not raw_fields:
+        raise RecipeError("Brak fields, np. {\"title\": \"h3 a@title\", \"price\": \".price\"}.")
+    fields = {str(k): _parse_field(str(k), v) for k, v in raw_fields.items()}
+
+    fetcher = data.get("fetcher", "http")
+    if fetcher not in FETCHERS:
+        raise RecipeError(f"fetcher musi być jednym z {FETCHERS} (http = szybkie zapytania z podszywaniem się pod przeglądarkę, browser = Chromium w trybie stealth).")
+    options = data.get("fetch_options") or {}
+    if not isinstance(options, dict):
+        raise RecipeError("fetch_options musi być obiektem.")
+    bad = set(options) - ALLOWED_OPTIONS[fetcher]
+    if bad:
+        raise RecipeError(f"Niedozwolone fetch_options dla fetcher={fetcher}: {sorted(bad)}. Dozwolone: {sorted(ALLOWED_OPTIONS[fetcher])}.")
+
+    dedupe = data.get("dedupe_key") or None
+    if dedupe and dedupe not in fields:
+        raise RecipeError(f"dedupe_key „{dedupe}” musi być nazwą jednego z pól.")
+    try:
+        max_pages = int(data.get("max_pages", 20))
+        delay = float(data.get("delay_s", 1.0))
+    except (TypeError, ValueError):
+        raise RecipeError("max_pages musi być liczbą całkowitą, a delay_s liczbą.") from None
+    if max_pages < 1:
+        raise RecipeError("max_pages musi być >= 1.")
+    nxt = data.get("next_page_selector") or None
+    match = data.get("match") or []
+    if isinstance(match, str):
+        match = [match]
+    return Recipe(
+        start_urls=starts, item_selector=item.strip(), fields=fields, next_page_selector=nxt, fetcher=fetcher,
+        fetch_options=options, max_pages=max_pages, delay_s=delay, dedupe_key=dedupe,
+        description=str(data.get("description", "")), match=[_check_url(m) for m in match],
+    )
+
+
+def check_name(name: str) -> str:
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise RecipeError(f"Nieprawidłowa nazwa przepisu {name!r}: dozwolone [a-z0-9_-], 2–61 znaków, np. 'books-toscrape-lista'.")
+    return name
+
+
+def _host(url: str) -> str:
+    h = urlsplit(url).netloc.lower().split("@")[-1].split(":")[0]
+    return h[4:] if h.startswith("www.") else h
+
+
+def _segments(url: str) -> list[str]:
+    return [s for s in urlsplit(url).path.split("/") if s]
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class RecipeStore:
+    """One JSON file per recipe: {"recipe": {...}, "meta": {created, updated, last_run}}."""
+
+    def __init__(self, directory: Path):
+        self.dir = directory
+
+    def _path(self, name: str) -> Path:
+        return self.dir / f"{check_name(name)}.json"
+
+    def _read(self, name: str) -> dict:
+        p = self._path(name)
+        if not p.is_file():
+            raise RecipeError(f"Nie ma przepisu „{name}”. Sprawdź list_recipes albo find_recipe.")
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _write(self, name: str, doc: dict) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        p = self._path(name)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+
+    def save(self, name: str, recipe: Recipe, overwrite: bool = False) -> None:
+        p = self._path(name)
+        meta = {"created": _now()}
+        if p.is_file():
+            if not overwrite:
+                raise RecipeError(f"Przepis „{name}” już istnieje. Użyj overwrite=true, żeby go zastąpić.")
+            meta = self._read(name).get("meta", meta)
+        meta["updated"] = _now()
+        self._write(name, {"recipe": recipe.to_dict(), "meta": meta})
+
+    def get(self, name: str) -> Recipe:
+        return parse_recipe(self._read(name)["recipe"])
+
+    def set_last_run(self, name: str, last_run: dict) -> None:
+        doc = self._read(name)
+        doc.setdefault("meta", {})["last_run"] = last_run
+        self._write(name, doc)
+
+    def names(self) -> list[str]:
+        if not self.dir.is_dir():
+            return []
+        return sorted(p.stem for p in self.dir.glob("*.json") if NAME_RE.match(p.stem))
+
+    def summary(self, name: str) -> dict:
+        doc = self._read(name)
+        r, meta = doc["recipe"], doc.get("meta", {})
+        out = {"name": name, "description": r.get("description", ""), "start_urls": r.get("start_urls", []),
+               "fields": list(r.get("fields", {})), "fetcher": r.get("fetcher", "http")}
+        lr = meta.get("last_run")
+        if lr:
+            out["last_run"] = {k: lr[k] for k in ("finished", "status", "items", "file", "warnings") if lr.get(k)}
+        return out
+
+    def find(self, url: str, limit: int = 3) -> list[dict]:
+        """Recipes for the same host, best path match first."""
+        _check_url(url)
+        host, segs = _host(url), _segments(url)
+        scored = []
+        for name in self.names():
+            try:
+                r = self._read(name)["recipe"]
+            except (OSError, ValueError, KeyError):
+                continue
+            best = -1
+            for u in [*r.get("start_urls", []), *r.get("match", [])]:
+                if _host(u) != host:
+                    continue
+                common = 0
+                for a, b in zip(_segments(u), segs):
+                    if a != b:
+                        break
+                    common += 1
+                best = max(best, common)
+            if best >= 0:
+                scored.append((best, name))
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        return [{**self.summary(n), "path_match": s} for s, n in scored[:limit]]
