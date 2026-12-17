@@ -3,6 +3,8 @@ growing the list (scroll / "show more") and clicking every item to read the wind
 
 from __future__ import annotations
 
+import json
+import time
 from typing import Any
 
 from scrapling import Selector
@@ -11,6 +13,34 @@ from cheap_scrapling.extract import extract_field
 from cheap_scrapling.recipes import Recipe
 
 STALE_ROUNDS = 2  # stop after this many rounds without new items
+SETTLE_POLL_MS = 500  # how often to recount items while waiting for the list to stop growing
+SETTLE_MAX_S = 15  # longest wait for a list that keeps growing
+
+
+def fingerprint(values: dict[str, str]) -> str:
+    """Identifies an item by its own field values, so a window read in the browser is matched to the same item
+    in the parsed page even when the list's order or length changed in between."""
+    return json.dumps(values, ensure_ascii=False, sort_keys=True)
+
+
+def item_values(locator: Any, recipe: Recipe, url: str) -> dict[str, str]:
+    sel, node = _fragment(locator, url)
+    return {name: extract_field(node, f, sel) for name, f in recipe.fields.items()}
+
+
+def wait_until_settled(page: Any, items: Any) -> int:
+    """Waits until the number of items stops changing (lists rendered in batches by JavaScript)."""
+    last, stable, end = -1, 0, time.monotonic() + SETTLE_MAX_S
+    while time.monotonic() < end:
+        n = items.count()
+        if n == last:
+            stable += 1
+            if stable >= 2:
+                break
+        else:
+            last, stable = n, 0
+        page.wait_for_timeout(SETTLE_POLL_MS)
+    return last
 
 
 def _wait_for_items(page: Any, recipe: Recipe, timeout_ms: int) -> bool:
@@ -73,26 +103,28 @@ def _close(page: Any, spec, box) -> None:
         pass
 
 
-def collect_details(page: Any, recipe: Recipe, limit: int, seen: set[str]) -> tuple[dict[int, dict | None], list[str]]:
+def collect_details(page: Any, recipe: Recipe, limit: int, seen: set[str]) -> tuple[dict[str, list], list[str]]:
     """Clicks items in document order and reads the window each one opens. Items whose dedupe key is in `seen`
-    are not clicked. Returns {item index: fields or None if the window did not open} and error messages."""
+    are not clicked. Returns {fingerprint of the item: [fields, or None if its window did not open], ...} (a list,
+    in case two items look the same) and error messages."""
     spec = recipe.detail
-    rows: dict[int, dict | None] = {}
+    rows: dict[str, list] = {}
     errors: list[str] = []
     if not _wait_for_items(page, recipe, spec.timeout_ms):
         return rows, errors
-    key_field = recipe.fields.get(recipe.dedupe_key) if (seen and recipe.dedupe_key) else None
+    key = recipe.dedupe_key if (seen and recipe.dedupe_key in recipe.fields) else None
     items = page.locator(recipe.item_selector)
-    clicked = 0
-    for i in range(items.count()):
-        if clicked >= limit:
-            break
+    if not recipe.load_more:  # load_more already waited for the list to stop growing
+        wait_until_settled(page, items)
+    clicked, i = 0, 0
+    while clicked < limit and i < items.count():
         item = items.nth(i)
-        if key_field:
-            sel, node = _fragment(item, page.url)
-            if extract_field(node, key_field, sel) in seen:
-                continue
+        i += 1
+        values = item_values(item, recipe, page.url)
+        if key and values.get(key) in seen:
+            continue
         clicked += 1
+        slot = rows.setdefault(fingerprint(values), [])
         target = item.locator(spec.click).first if spec.click else item
         box = page.locator(spec.container).last
         try:
@@ -102,11 +134,11 @@ def collect_details(page: Any, recipe: Recipe, limit: int, seen: set[str]) -> tu
             if spec.wait_ms:
                 page.wait_for_timeout(spec.wait_ms)
             sel, node = _fragment(box, page.url)
-            rows[i] = {name: extract_field(node, f, sel) for name, f in spec.fields.items()}
+            slot.append({name: extract_field(node, f, sel) for name, f in spec.fields.items()})
         except Exception as e:  # noqa: BLE001 - one broken item must not stop the others
-            rows[i] = None
+            slot.append(None)
             if len(errors) < 5:
-                errors.append(f"element {i + 1}: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
+                errors.append(f"element {i}: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
         finally:
             _close(page, spec, box)
     return rows, errors

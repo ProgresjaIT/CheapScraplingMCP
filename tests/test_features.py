@@ -160,3 +160,22 @@ def test_only_new_with_clicks_skips_known_items(site, settings, chrome):
     job = run(settings, store, "katalog", max_items=2, only_new=True)
     assert job["status"] == "done" and job["known_skipped"] == 2, job
     assert [(r["name"], r["url"]) for r in rows_of(settings, "katalog")] == [("360 PAY", "https://360pay.pl"), ("Bez strony", "")]
+
+
+@needs_chrome
+def test_clicks_survive_lists_rendered_in_batches(site, settings, chrome):
+    """Regression: items rendered after the clicking started, and a batch inserted at the top, used to leave the
+    website empty (the browser clicked only what was there, and windows were matched to items by position)."""
+    store = RecipeStore(settings.recipes_dir)
+    store.save("logos", parse_recipe({
+        "start_url": f"{site}/batches.html", "fetcher": "browser", "delay_s": 0, "dedupe_key": "name",
+        "item_selector": "img[src^='/assets/exhibitor-logo/']", "fields": {"name": "@alt"},
+        "fetch_options": {"wait_selector": "img[src*='/assets/exhibitor-logo/']"},
+        "detail": {"container": "[role=dialog]", "fields": {"www": "a[href^=http]@href"}}}))
+    first = run(settings, store, "logos", max_items=3)
+    assert [(r["name"], r["www"]) for r in rows_of(settings, "logos")] == [
+        ("P1", "https://p1.pl"), ("P2", "https://p2.pl"), ("F1", "https://f1.pl")], first
+    second = run(settings, store, "logos", max_items=3, only_new=True)
+    assert second["known_skipped"] == 3 and not second["warnings"], second
+    assert [(r["name"], r["www"]) for r in rows_of(settings, "logos")] == [
+        ("F2", "https://f2.pl"), ("F3", "https://f3.pl"), ("F4", "https://f4.pl")]

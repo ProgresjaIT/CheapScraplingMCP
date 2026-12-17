@@ -36,6 +36,7 @@ def site(tmp_path_factory):
     (shop / "page-3.html").write_text(page(3, [10, 11, 12], True), encoding="utf-8")  # 10 repeats: dedupe
     (shop / "empty.html").write_text("<html><body><p>Nic tu nie ma</p></body></html>", encoding="utf-8")
     (shop / "catalog.html").write_text(CATALOG_JS, encoding="utf-8")
+    (shop / "batches.html").write_text(BATCHES, encoding="utf-8")
     (shop / "scroll.html").write_text(GROWING % ("scroll", 20), encoding="utf-8")
     (shop / "button.html").write_text(GROWING % ("button", 15), encoding="utf-8")
     products = root / "p"
@@ -108,4 +109,20 @@ let busy = false;
 if (mode === 'scroll') { document.getElementById('more').style.display = 'none';
   window.addEventListener('scroll', () => { if (busy) return; busy = true; setTimeout(() => { add(); busy = false; }, 200); }); }
 else { document.getElementById('more').onclick = () => setTimeout(add, 200); }
+</script></body></html>"""
+
+
+# Like catalogue.translogistica.pl: logos rendered in batches, a "premium" batch later inserted at the TOP,
+# the company website only in a dialog opened by clicking the logo.
+BATCHES = """<html><head><title>Katalog</title></head><body><div id="grid"></div><script>
+function tile(n) { const d = document.createElement('div'); d.className = 'tile';
+  d.innerHTML = '<img src="/assets/exhibitor-logo/' + n + '.png" alt="' + n + '">';
+  d.onclick = () => setTimeout(() => { const m = document.createElement('div'); m.setAttribute('role', 'dialog');
+    m.innerHTML = '<h2>' + n + '</h2><a href="https://' + n.toLowerCase() + '.pl">www</a>'; document.body.appendChild(m);
+    const h = e => { if (e.key === 'Escape') { m.remove(); document.removeEventListener('keydown', h); } };
+    document.addEventListener('keydown', h); }, 100);
+  return d; }
+const g = document.getElementById('grid');
+setTimeout(() => { for (const n of ['F1', 'F2', 'F3', 'F4', 'F5']) g.appendChild(tile(n)); }, 300);
+setTimeout(() => { for (const n of ['P2', 'P1']) g.prepend(tile(n)); for (const n of ['F6', 'F7', 'F8']) g.appendChild(tile(n)); }, 1200);
 </script></body></html>"""

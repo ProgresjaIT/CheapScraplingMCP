@@ -35,7 +35,7 @@ def scrape_page(get: Callable, url: str, recipe: Recipe, limit: int = NO_LIMIT, 
     holder: dict = {}
     action = None
     if recipe.load_more or recipe.detail:
-        from cheap_scrapling.details import collect_details, load_more
+        from cheap_scrapling.details import collect_details, fingerprint, load_more
 
         def action(p):
             try:
@@ -50,22 +50,29 @@ def scrape_page(get: Callable, url: str, recipe: Recipe, limit: int = NO_LIMIT, 
     all_rows = extract_items(page, recipe)
     result = PageResult(page, [], len(all_rows), load_more=holder.get("load_more"))
     result.detail_errors = list(holder.get("errors", []))
-    details: dict[int, dict | None] = holder.get("rows", {})
+    details: dict[str, list] = holder.get("rows", {})
     key_field = _key_field(recipe)
+    not_clicked = 0
 
-    for i, row in enumerate(all_rows):
+    for row in all_rows:
         if len(result.rows) >= limit:
             break
         if seen and key_field and row.get(recipe.dedupe_key) and row[recipe.dedupe_key] in seen:
             result.known_skipped += 1
             continue
         if recipe.detail:
-            d = details.get(i)
+            slot = details.get(fingerprint({k: row[k] for k in recipe.fields}))
+            if slot is None:  # the browser never clicked this item
+                not_clicked += 1
+            d = slot.pop(0) if slot else None
             if d is None:
                 result.detail_failed += 1
             row.update(d or dict.fromkeys(recipe.detail.fields, ""))
         result.rows.append(row)
 
+    if not_clicked and len(result.detail_errors) < 5:
+        result.detail_errors.append(f"{not_clicked} elementów nie zostało klikniętych: nie było ich jeszcze na stronie, "
+                                    f"gdy przeglądarka klikała (lista doładowuje się? dodaj load_more albo wait_selector).")
     if recipe.detail_page:
         _add_detail_pages(get, recipe, result, delay_s)
     return result
