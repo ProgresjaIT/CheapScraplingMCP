@@ -74,6 +74,34 @@ class DetailSpec:
 
 
 @dataclass
+class LoadMoreSpec:
+    """Browser only: lists that grow on scroll or after clicking "show more"."""
+    mode: str = "scroll"  # "scroll" or "button"
+    button: str = ""  # CSS of the "show more" button (mode=button)
+    max_rounds: int = 30  # most scrolls/clicks
+    wait_ms: int = 1000  # pause after each round for new items to load
+
+    def to_dict(self) -> dict:
+        d = {"mode": self.mode}
+        if self.button:
+            d["button"] = self.button
+        for k, default in (("max_rounds", 30), ("wait_ms", 1000)):
+            if getattr(self, k) != default:
+                d[k] = getattr(self, k)
+        return d
+
+
+@dataclass
+class DetailPageSpec:
+    """Item links to its own page (another URL): fetch it and read more fields there."""
+    url_field: str  # name of an item field holding the link (absolute URL)
+    fields: dict[str, FieldSpec]  # selectors relative to the whole detail page
+
+    def to_dict(self) -> dict:
+        return {"url_field": self.url_field, "fields": {k: v.to_dict() for k, v in self.fields.items()}}
+
+
+@dataclass
 class Recipe:
     start_urls: list[str]
     item_selector: str
@@ -88,16 +116,24 @@ class Recipe:
     match: list[str] = field(default_factory=list)  # extra URL prefixes this recipe applies to
     detail: DetailSpec | None = None
     max_items: int | None = None
+    load_more: LoadMoreSpec | None = None
+    detail_page: DetailPageSpec | None = None
+    only_new: bool = False  # skip records whose dedupe_key is in an earlier CSV of this recipe
+
+    @property
+    def extra_fields(self) -> dict[str, FieldSpec]:
+        return {**(self.detail.fields if self.detail else {}), **(self.detail_page.fields if self.detail_page else {})}
 
     @property
     def columns(self) -> list[str]:
-        return list(self.fields) + (list(self.detail.fields) if self.detail else [])
+        return list(self.fields) + list(self.extra_fields)
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d["fields"] = {k: v.to_dict() for k, v in self.fields.items()}
-        d["detail"] = self.detail.to_dict() if self.detail else None
-        return {k: v for k, v in d.items() if v not in (None, "", [], {})}
+        for k in ("detail", "load_more", "detail_page"):
+            d[k] = getattr(self, k).to_dict() if getattr(self, k) else None
+        return {k: v for k, v in d.items() if v not in (None, "", [], {}, False)}
 
 
 def _parse_field(name: str, spec: Any) -> FieldSpec:
@@ -172,9 +208,17 @@ def parse_recipe(data: Any) -> Recipe:
         raise RecipeError(f"Niedozwolone fetch_options dla fetcher={fetcher}: {sorted(bad)}. Dozwolone: {sorted(ALLOWED_OPTIONS[fetcher])}.")
 
     detail = _parse_detail(data.get("detail"), fetcher, fields)
+    load_more = _parse_load_more(data.get("load_more"), fetcher)
+    detail_page = _parse_detail_page(data.get("detail_page"), fields)
+    if detail and detail_page:
+        raise RecipeError("Użyj detail (okienko po kliknięciu) albo detail_page (osobny adres), nie obu naraz.")
+    extra = {**(detail.fields if detail else {}), **(detail_page.fields if detail_page else {})}
     dedupe = data.get("dedupe_key") or None
-    if dedupe and dedupe not in fields and not (detail and dedupe in detail.fields):
+    if dedupe and dedupe not in fields and dedupe not in extra:
         raise RecipeError(f"dedupe_key „{dedupe}” musi być nazwą jednego z pól.")
+    only_new = bool(data.get("only_new", False))
+    if only_new and not dedupe:
+        raise RecipeError("only_new wymaga dedupe_key (pole, po którym rozpoznać rekord, np. \"url\").")
     try:
         max_pages = int(data.get("max_pages", 20))
         delay = float(data.get("delay_s", 1.0))
@@ -193,8 +237,54 @@ def parse_recipe(data: Any) -> Recipe:
         start_urls=starts, item_selector=item.strip(), fields=fields, next_page_selector=nxt, fetcher=fetcher,
         fetch_options=options, max_pages=max_pages, delay_s=delay, dedupe_key=dedupe,
         description=str(data.get("description", "")), match=[_check_url(m) for m in match],
-        detail=detail, max_items=max_items,
+        detail=detail, max_items=max_items, load_more=load_more, detail_page=detail_page, only_new=only_new,
     )
+
+
+def _parse_load_more(raw: Any, fetcher: str) -> LoadMoreSpec | None:
+    if not raw:
+        return None
+    if fetcher != "browser":
+        raise RecipeError("load_more (przewijanie / „Pokaż więcej”) działa tylko z fetcher=\"browser\".")
+    if raw in ("scroll", True):
+        raw = {"mode": "scroll"}
+    if not isinstance(raw, dict):
+        raise RecipeError("load_more musi być obiektem {mode: scroll|button, button?, max_rounds?, wait_ms?}.")
+    unknown = set(raw) - {"mode", "button", "max_rounds", "wait_ms"}
+    if unknown:
+        raise RecipeError(f"load_more: nieznane klucze {sorted(unknown)}.")
+    button = str(raw.get("button") or "").strip()
+    mode = raw.get("mode") or ("button" if button else "scroll")
+    if mode not in ("scroll", "button"):
+        raise RecipeError("load_more.mode: \"scroll\" (lista rośnie przy przewijaniu) albo \"button\" (przycisk „Pokaż więcej”).")
+    if mode == "button" and not button:
+        raise RecipeError("load_more.button: podaj selektor CSS przycisku „Pokaż więcej”.")
+    try:
+        rounds, wait_ms = int(raw.get("max_rounds", 30)), int(raw.get("wait_ms", 1000))
+    except (TypeError, ValueError):
+        raise RecipeError("load_more.max_rounds i load_more.wait_ms muszą być liczbami.") from None
+    return LoadMoreSpec(mode, button, min(max(1, rounds), 500), min(max(100, wait_ms), 30000))
+
+
+def _parse_detail_page(raw: Any, item_fields: dict) -> DetailPageSpec | None:
+    if not raw:
+        return None
+    if not isinstance(raw, dict):
+        raise RecipeError("detail_page musi być obiektem {url_field, fields}.")
+    unknown = set(raw) - {"url_field", "fields"}
+    if unknown:
+        raise RecipeError(f"detail_page: nieznane klucze {sorted(unknown)}.")
+    url_field = raw.get("url_field")
+    if url_field not in item_fields:
+        raise RecipeError(f"detail_page.url_field musi być nazwą pola z fields, które zawiera link (np. \"url\": \"a@href\"); jest {url_field!r}.")
+    fields = raw.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise RecipeError("detail_page.fields: podaj pola do odczytania z podstrony, np. {\"opis\": \".description\"}.")
+    parsed = {str(k): _parse_field(str(k), v) for k, v in fields.items()}
+    clash = set(parsed) & set(item_fields)
+    if clash:
+        raise RecipeError(f"detail_page.fields i fields mają te same nazwy: {sorted(clash)}.")
+    return DetailPageSpec(url_field, parsed)
 
 
 def _parse_detail(raw: Any, fetcher: str, item_fields: dict) -> DetailSpec | None:
@@ -293,7 +383,8 @@ class RecipeStore:
         doc = self._read(name)
         r, meta = doc["recipe"], doc.get("meta", {})
         out = {"name": name, "description": r.get("description", ""), "start_urls": r.get("start_urls", []),
-               "fields": list(r.get("fields", {})) + list((r.get("detail") or {}).get("fields", {})),
+               "fields": list(r.get("fields", {})) + list((r.get("detail") or {}).get("fields", {}))
+               + list((r.get("detail_page") or {}).get("fields", {})),
                "fetcher": r.get("fetcher", "http")}
         lr = meta.get("last_run")
         if lr:

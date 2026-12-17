@@ -64,12 +64,16 @@ class JobManager:
     # --- public API -----------------------------------------------------------------------------
 
     def start(self, name: str, max_pages: int | None = None, start_urls: list[str] | None = None,
-              max_items: int | None = None) -> dict:
+              max_items: int | None = None, only_new: bool | None = None) -> dict:
         recipe = self.store.get(name)
         if start_urls:
             recipe = _with(recipe, start_urls=start_urls)
         if max_items:
             recipe = _with(recipe, max_items=max(1, int(max_items)))
+        if only_new is not None:
+            if only_new and not recipe.dedupe_key:
+                raise RecipeError(f"only_new wymaga dedupe_key w przepisie „{name}” (np. \"url\"). Dodaj je przez save_recipe z overwrite=true.")
+            recipe = _with(recipe, only_new=bool(only_new))
         pages = min(max_pages or recipe.max_pages, self.s.max_pages_limit)
         with self.lock:
             if name in self.running:
@@ -92,6 +96,20 @@ class JobManager:
         if p.is_file():
             return json.loads(p.read_text(encoding="utf-8"))
         raise RecipeError(f"Nie ma zadania {job_id}.")
+
+    def known_keys(self, name: str, key: str | None) -> set[str]:
+        """Values of the dedupe column in every earlier CSV of this recipe (output/<name>/*.csv)."""
+        found: set[str] = set()
+        folder = self.s.output_dir / name
+        if not key or not folder.is_dir():
+            return found
+        for f in folder.glob("*.csv"):
+            try:
+                with open(f, newline="", encoding="utf-8-sig") as fh:
+                    found.update(v for r in csv.DictReader(fh) if (v := r.get(key)))
+            except (OSError, csv.Error, UnicodeDecodeError):
+                continue
+        return found
 
     def sample(self, job: dict, rows: int = 3) -> list[dict]:
         """First rows of a finished job's CSV."""
@@ -124,11 +142,15 @@ class JobManager:
         stamp = job["job_id"][:15]
         out_dir = self.s.output_dir / name
         out_file = out_dir / f"{stamp}.csv"
+        n = 2
+        while out_file.exists():  # two runs started within the same second: never overwrite an earlier result
+            out_file, n = out_dir / f"{stamp}-{n}.csv", n + 1
         columns = recipe.columns + ["_source_url"]
         empties = dict.fromkeys(recipe.columns, 0)
         detail_failed, detail_errors = 0, []
-        seen: set[str] = set()
-        duplicates = 0
+        known = self.known_keys(name, recipe.dedupe_key) if recipe.only_new else set()
+        seen: set[str] = set(known)
+        duplicates = known_skipped = 0
         delay = max(recipe.delay_s, self.s.min_delay_s)
         with self.lock:
             self.busy.add(self._job_path(job["job_id"]))
@@ -145,12 +167,17 @@ class JobManager:
                         visited.add(url)
                         if pages:
                             time.sleep(delay)
-                        res = scrape_page(get, url, recipe, self._left(job, recipe))
+                        res = scrape_page(get, url, recipe, self._left(job, recipe), known or None, delay)
                         page, rows = res.page, res.rows
                         detail_failed += res.detail_failed
                         detail_errors += res.detail_errors
+                        known_skipped += res.known_skipped
                         pages += 1
                         status = status_of(page)
+                        if res.total_items and not rows:  # every item already known: look further
+                            self._update(job, pages=pages)
+                            url = next_page_url(page, recipe.next_page_selector)
+                            continue
                         if not rows:
                             msg = f"Strona {url}: 0 elementów dla item_selector (status {status}).{blocked_hint(status, recipe.fetcher)}"
                             if job["items"] == 0 and url == start and start == recipe.start_urls[0]:
@@ -160,6 +187,9 @@ class JobManager:
                         for r in rows:
                             if recipe.dedupe_key:
                                 key = r.get(recipe.dedupe_key, "")
+                                if key and key in known:
+                                    known_skipped += 1
+                                    continue
                                 if key and key in seen:
                                     duplicates += 1
                                     continue
@@ -174,7 +204,8 @@ class JobManager:
                 if pages >= max_pages and url and self._left(job, recipe) > 0:
                     self._warn(job, f"Zatrzymano na limicie max_pages={max_pages}; są kolejne strony.")
             if detail_failed:
-                self._warn(job, f"Okienko szczegółów nie otworzyło się dla {detail_failed} elementów (puste pola detail). "
+                what = "Okienko szczegółów nie otworzyło się" if recipe.detail else "Nie udało się odczytać podstrony"
+                self._warn(job, f"{what} dla {detail_failed} elementów (puste pola szczegółów). "
                                 f"Przykład: {detail_errors[0] if detail_errors else '-'}")
             items = job["items"]
             if items:
@@ -182,8 +213,9 @@ class JobManager:
                     if n / items > EMPTY_WARN:
                         self._warn(job, f"Pole „{k}” puste w {round(100 * n / items)}% wierszy: selektor może być zły lub nieaktualny.")
             shutil.copyfile(out_file, out_dir / "latest.csv")
+            extra = {"known_skipped": known_skipped} if recipe.only_new else {}
             self._update(job, status="done", finished=_now(), duplicates_skipped=duplicates,
-                         latest=self.s.display_path(out_dir / "latest.csv"))
+                         latest=self.s.display_path(out_dir / "latest.csv"), **extra)
         except Exception as e:  # noqa: BLE001 - the job reports every failure instead of dying silently
             detail = str(e) if isinstance(e, RecipeError) else f"{type(e).__name__}: {e}"
             self._update(job, status="failed", finished=_now(), error=detail[:1000])

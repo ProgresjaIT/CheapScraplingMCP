@@ -36,6 +36,14 @@ def site(tmp_path_factory):
     (shop / "page-3.html").write_text(page(3, [10, 11, 12], True), encoding="utf-8")  # 10 repeats: dedupe
     (shop / "empty.html").write_text("<html><body><p>Nic tu nie ma</p></body></html>", encoding="utf-8")
     (shop / "catalog.html").write_text(CATALOG_JS, encoding="utf-8")
+    (shop / "scroll.html").write_text(GROWING % ("scroll", 20), encoding="utf-8")
+    (shop / "button.html").write_text(GROWING % ("button", 15), encoding="utf-8")
+    products = root / "p"
+    products.mkdir()
+    for i in range(1, 12):  # 12 has no page: 404
+        (products / f"{i}.html").write_text(
+            f'<html><body><h1>Książka numer {i}</h1><div class="desc">Opis książki {i}</div>'
+            f'<span class="isbn">978-{i:04d}</span></body></html>', encoding="utf-8")
     handler = partial(SimpleHTTPRequestHandler, directory=str(root))
     handler.log_message = lambda *a, **k: None
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -85,3 +93,19 @@ for (const [n, w] of data) {
 }
 setTimeout(() => document.getElementById('root').appendChild(grid), 300);
 </script></body></html>""" % __import__("json").dumps(EXHIBITORS)
+
+
+# Lists that grow: on scroll (infinite scroll) or after clicking "Pokaż więcej"; mode and total are filled in.
+GROWING = """<html><head><title>Lista</title></head><body><ul id="list"></ul><button id="more">Pokaż więcej</button>
+<div style="height:3000px"></div><script>
+const mode = "%s", total = %d; let n = 0;
+function add() { const l = document.getElementById('list');
+  for (let k = 0; k < 5 && n < total; k++) { n++; const li = document.createElement('li'); li.className = 'row';
+    li.innerHTML = '<a href="/item/' + n + '">Pozycja ' + n + '</a>'; l.appendChild(li); }
+  if (n >= total) document.getElementById('more').remove(); }
+add();
+let busy = false;
+if (mode === 'scroll') { document.getElementById('more').style.display = 'none';
+  window.addEventListener('scroll', () => { if (busy) return; busy = true; setTimeout(() => { add(); busy = false; }, 200); }); }
+else { document.getElementById('more').onclick = () => setTimeout(add, 200); }
+</script></body></html>"""

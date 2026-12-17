@@ -79,5 +79,5 @@ def test_tools_inspect_click_and_test_detail(site, settings, monkeypatch):
     assert "1 dopasowań" in out and 'a [href="https://adar.pl"' in out, out
     tested = json.loads(call(srv, "test_recipe", recipe={**DETAIL_RECIPE, "start_url": f"{site}/catalog.html",
                                                           "fetch_options": {"wait_selector": "h4"}}))
-    assert tested["items_on_page"] == 5 and tested["detail_tested_on"] == 3, tested
+    assert tested["items_on_page"] == 5 and tested["details_tested_on"] == 3, tested
     assert tested["sample"][1] == {"name": "Ad Rem Group", "url": "https://adrem.pl"}

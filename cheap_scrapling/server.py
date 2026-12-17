@@ -13,6 +13,7 @@ import anyio
 from mcp.server import MCPServer
 
 from cheap_scrapling.config import Settings
+from cheap_scrapling.diagnose import diagnose
 from cheap_scrapling.extract import empty_ratio, next_page_url
 from cheap_scrapling.fetch import blocked_hint, fetch_one, open_fetcher, status_of
 from cheap_scrapling.recipes import FETCHERS, RecipeError, RecipeStore, _check_url, check_name, parse_recipe
@@ -22,7 +23,7 @@ from cheap_scrapling.skeleton import page_outline
 
 INSTRUCTIONS = """Cheap scraping: work out selectors once, then scrape without reading pages.
 Workflow: find_recipe(url) first. If a recipe fits, run_recipe(name), then job_status(job_id) (it waits for the job itself; do not sleep).
-Otherwise: inspect_page(url) -> write a recipe -> test_recipe(recipe) until rows look right -> save_recipe -> run_recipe.
+Otherwise: inspect_page(url) -> test_recipe(its draft recipe), fix what "problems" names -> save_recipe -> run_recipe.
 Data shown only after clicking an item (modal): inspect_page(url, fetcher="browser", click=item, css_selector="[role=dialog]"), then recipe.detail.
 Never paste page contents to the user; report the CSV path, row count and warnings.
 If a run warns that fields are empty or finds 0 items, the site changed: inspect_page again and fix the recipe."""
@@ -37,14 +38,17 @@ RECIPE_DOC = (
     '"max_pages": 20, "max_items": null, "delay_s": 1.0, "dedupe_key": "field name", "description": "…", '
     '"detail": {"container": "CSS of the window that opens after clicking an item, e.g. [role=dialog]", '
     '"fields": {...same syntax, read from that window}, "click": "CSS inside the item to click (default: item)", '
-    '"close": "Escape" | "CSS of close button"} (browser only: for data shown only after a click)}. '
+    '"close": "Escape" | "CSS of close button"} (browser only: for data shown only after a click), '
+    '"detail_page": {"url_field": "item field with the link", "fields": {...read from that page}} (item links to its '
+    'own page), "load_more": {"mode": "scroll"} | {"mode": "button", "button": "CSS"} (browser only: list grows on '
+    'scroll / "show more"), "only_new": true (skip records already in earlier CSVs; needs dedupe_key)}. '
     'Prefer selectors that survive redesigns: tags, roles, attributes, :has() (e.g. "div:has(> h4)", '
     '"a[href^=http]") over generated classes like sc-xYz/css-1abc.'
 )
 
 
 MAX_WAIT_S = 55  # below the usual 60 s tool-call timeouts of MCP clients
-RUN_NAME = re.compile(r"^\d{8}-\d{6}\.csv$")
+RUN_NAME = re.compile(r"^\d{8}-\d{6}(-\d+)?\.csv$")
 
 
 def _dump(obj: Any) -> str:
@@ -85,7 +89,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
     @guard
     async def inspect_page(url: str, fetcher: str = "http", css_selector: str | None = None,
                            fetch_options: dict | None = None, click: str | None = None, max_chars: int = 4000) -> str:
-        """Compact outline of a page for choosing selectors: repeated blocks with field selectors, and next-page links.
+        """Compact outline of a page for choosing selectors: repeated blocks with field selectors, next-page links
+        and a draft recipe to pass straight to test_recipe.
         Use css_selector to zoom into one region. fetcher: "http" or "browser". click (browser only): CSS of an
         element to click first, e.g. the first item, then css_selector="[role=dialog]" shows the window it opens."""
         _check_url(url)
@@ -109,26 +114,33 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
     @mcp.tool(structured_output=False, description=(
         "Run a recipe on ONE page (default: its first start URL) and show 3 sample rows, row count, the share of "
-        "empty values per field and the next-page URL found. With detail only 3 items are clicked. Nothing is saved. " + RECIPE_DOC))
+        "empty values per field, the next-page URL found and, when something is off, \"problems\" naming the broken "
+        "selector plus the first item's outline (fix it from that, no new inspect_page needed). With detail or "
+        "detail_page only 3 items are opened. Nothing is saved. " + RECIPE_DOC))
     @guard
     async def test_recipe(recipe: dict, url: str | None = None) -> str:
         r = parse_recipe(recipe)
         target = _check_url(url) if url else r.start_urls[0]
 
+        slow = bool(r.detail or r.detail_page)
+
         def run_one():
             with open_fetcher(r.fetcher, r.fetch_options) as get:
-                return scrape_page(get, target, r, 3 if r.detail else NO_LIMIT)
+                return scrape_page(get, target, r, 3 if slow else NO_LIMIT, None, s.min_delay_s if r.detail_page else 0)
 
         res = await anyio.to_thread.run_sync(run_one)
         page, rows, st = res.page, res.rows, status_of(res.page)
         out = {"status": st, "items_on_page": res.total_items, "sample": _short_rows(rows),
                "empty_ratio": empty_ratio(rows), "next_page": next_page_url(page, r.next_page_selector)}
-        if r.detail:
-            out["detail_tested_on"] = len(rows)
+        if res.load_more:
+            out["load_more"] = res.load_more
+        if slow:
+            out["details_tested_on"] = len(rows)
             if res.detail_errors:
                 out["detail_errors"] = res.detail_errors
-        if not rows:
-            out["hint"] = "item_selector nic nie znalazł; sprawdź inspect_page." + blocked_hint(st, r.fetcher)
+        out.update(diagnose(page, r, rows, res.total_items))
+        if not res.total_items and blocked_hint(st, r.fetcher):
+            out["hint"] = blocked_hint(st, r.fetcher).strip()
         elif r.next_page_selector and not out["next_page"]:
             out["hint"] = "next_page_selector nie znalazł linku (ostatnia strona albo zły selektor)."
         return _dump(out)
@@ -143,13 +155,13 @@ def build_server(settings: Settings | None = None) -> MCPServer:
     @mcp.tool(structured_output=False)
     @guard
     async def run_recipe(name: str, max_pages: int | None = None, start_urls: list[str] | None = None,
-                         max_items: int | None = None) -> str:
+                         max_items: int | None = None, only_new: bool | None = None) -> str:
         """Start scraping with a saved recipe in the background (no AI, results go to CSV). Returns job_id; check
         job_status every 15-30 s. start_urls overrides the recipe's start URLs (e.g. another category, same layout);
-        max_items stops after that many rows."""
+        max_items stops after that many rows; only_new=true keeps only records not in earlier CSVs of this recipe."""
         if start_urls:
             start_urls = [_check_url(u) for u in start_urls]
-        job = jobs.start(name, max_pages, start_urls, max_items)
+        job = jobs.start(name, max_pages, start_urls, max_items, only_new)
         return _dump({k: job[k] for k in ("job_id", "status", "max_pages")})
 
     @mcp.tool(structured_output=False)

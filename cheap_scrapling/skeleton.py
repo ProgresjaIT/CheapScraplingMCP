@@ -6,6 +6,7 @@ first one field by field with a CSS selector for each, and lists likely "next pa
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from typing import Any
@@ -244,7 +245,56 @@ def page_outline(page: Any, url: str, status: int, fetcher: str, css_selector: s
                      f"fetcher=\"browser\", click=\"{groups[0]['selector']}\", css_selector=\"[role=dialog]\"), potem recipe.detail.")
     pages = find_pagination(root)
     lines.append("Następna strona (kandydaci na next_page_selector): " + ("; ".join(f"{s} → {h}" for s, h in pages) if pages else "nie znaleziono"))
-    return _cap("\n".join(lines), max_chars)
+    if not groups:
+        return _cap("\n".join(lines), max_chars)
+    draft = "Szkic przepisu (sprawdź test_recipe, popraw nazwy pól i usuń zbędne):\n" + json.dumps(
+        draft_recipe(groups[0], pages, url, fetcher), ensure_ascii=False, separators=(",", ":"))
+    return _cap("\n".join(lines), max(300, max_chars - len(draft) - 1)) + "\n" + draft
+
+
+PRICE = re.compile(r"(\d[\d\s.,]*\s?(zł|pln|€|eur|\$|usd|£|gbp|chf|kč)\b|(€|\$|£)\s?\d)", re.I)
+HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+
+
+def draft_recipe(group: dict, pages: list[tuple[str, str]], url: str, fetcher: str, max_fields: int = 6) -> dict:
+    """A first recipe guessed from the best block: title, url, price, image, then other texts."""
+    member = group["first"]
+    fields: dict[str, str] = {}
+    texts = 0
+    for d in member.iter():
+        if len(fields) >= max_fields:
+            break
+        if not isinstance(d.tag, str) or d.tag in SKIP:
+            continue
+        rel = "" if d is member else _relative(member, d)
+        if " ×" in rel:
+            continue
+        has_child_text = any(isinstance(c.tag, str) and c.tag not in SKIP and _text(c) for c in d)
+        text = "" if has_child_text else _text(d)
+        if "url" not in fields and d.get("href") and not d.get("href", "").startswith(("#", "javascript:")):
+            fields["url"] = f"{rel}@href"
+            if "title" not in fields and d.get("title"):
+                fields["title"] = f"{rel}@title"
+                continue
+        if "image" not in fields and d.tag == "img" and d.get("src"):
+            fields["image"] = f"{rel}@src"
+            continue
+        if not text or d is member:
+            continue
+        if "title" not in fields and (d.tag in HEADINGS or (d.tag == "a" and len(text) > 3)):
+            fields["title"] = rel
+        elif "price" not in fields and PRICE.search(text):
+            fields["price"] = rel
+        elif rel not in fields.values():
+            texts += 1
+            fields[f"text{texts}"] = rel
+    draft: dict = {"start_url": url, "fetcher": fetcher, "item_selector": group["selector"], "fields": fields}
+    css_pages = [s for s, _ in pages if not s.startswith("(") and "(tekst" not in s]
+    if css_pages:
+        draft["next_page_selector"] = css_pages[0]
+    if "url" in fields:
+        draft["dedupe_key"] = "url"
+    return draft
 
 
 def _cap(text: str, max_chars: int) -> str:

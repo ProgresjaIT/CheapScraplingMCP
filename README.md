@@ -11,10 +11,10 @@ podsumowanie (liczba wierszy, ścieżka pliku, ostrzeżenia). Gdy wracasz do zna
 | Narzędzie | Co robi |
 |---|---|
 | `find_recipe(url)` | szuka zapisanego przepisu dla strony (ta sama domena, najlepiej pasująca ścieżka) |
-| `inspect_page(url, fetcher, css_selector?, click?)` | skrócony szkielet strony: powtarzające się bloki z selektorami pól, linki „następna strona”; z `click` najpierw klika element (np. kafelek) i pokazuje okienko, które się otworzyło; limit 4000 znaków |
-| `test_recipe(recipe, url?)` | uruchamia przepis na jednej stronie: 3 przykładowe wiersze, % pustych pól, następna strona |
+| `inspect_page(url, fetcher, css_selector?, click?)` | skrócony szkielet strony: powtarzające się bloki z selektorami pól, linki „następna strona” i **gotowy szkic przepisu** do `test_recipe`; z `click` najpierw klika element (np. kafelek) i pokazuje okienko, które się otworzyło; limit 4000 znaków |
+| `test_recipe(recipe, url?)` | uruchamia przepis na jednej stronie: 3 przykładowe wiersze, % pustych pól, następna strona; gdy coś nie gra, `problems` mówi, który selektor nie pasuje albo daje pustą wartość, i dokłada zarys pierwszego elementu, żeby poprawić przepis bez ponownego `inspect_page` |
 | `save_recipe(name, recipe)` | zapisuje przepis |
-| `run_recipe(name, max_pages?, start_urls?, max_items?)` | startuje zbieranie w tle, zwraca `job_id` |
+| `run_recipe(name, max_pages?, start_urls?, max_items?, only_new?)` | startuje zbieranie w tle, zwraca `job_id`; `only_new=true` zapisuje tylko rekordy, których nie było we wcześniejszych CSV |
 | `job_status(job_id, wait_s?)` | czeka do `wait_s` s (domyślnie 25, max 55) na koniec zadania, potem zwraca postęp, liczbę wierszy, plik CSV, ostrzeżenia i 3 przykładowe wiersze |
 | `preview_results(name, offset?, rows?, run?)` | wiersze z CSV (np. firmy 6–10: `offset=5, rows=5`), bo agent nie widzi plików na serwerze |
 | `list_recipes()` | wszystkie przepisy z ostatnim uruchomieniem |
@@ -78,6 +78,40 @@ ok. 1 s na element, więc duże katalogi zbierają się kilka minut w tle. `test
 Selektory jak `div:has(> div.MuiBox-root)` muszą działać i w przeglądarce, i w parserze: zwykły CSS z `:has()`,
 bez rozszerzeń Playwrighta (`:text()`, `>>`).
 
+## Lista doładowywana przy przewijaniu lub przyciskiem (`load_more`)
+
+Tylko `fetcher: "browser"`. Przed zbieraniem przeglądarka przewija stronę do końca albo klika „Pokaż więcej”,
+aż przestaną dochodzić nowe elementy, skończy się `max_rounds` albo będzie ich co najmniej `max_items`.
+
+```json
+"load_more": {"mode": "scroll"}
+"load_more": {"mode": "button", "button": "button.load-more", "max_rounds": 30, "wait_ms": 1000}
+```
+
+Listy „wirtualne”, które usuwają z kodu strony elementy przewinięte poza ekran, nie są obsługiwane.
+
+## Szczegóły pod osobnym adresem (`detail_page`)
+
+Gdy element listy prowadzi linkiem do własnej podstrony (np. `/produkt/123`), przepis wchodzi na każdą
+z nich w tej samej sesji (z przerwą `delay_s`) i czyta dodatkowe pola. Działa z `http` i `browser`.
+
+```json
+"fields": {"name": "h3 a", "url": "h3 a@href"},
+"detail_page": {"url_field": "url", "fields": {"opis": ".description", "telefon": "a[href^=tel]@href"}}
+```
+
+`url_field` to nazwa pola z linkiem. Selektory w `detail_page.fields` dotyczą całej podstrony. Nie łączy się
+z `detail` (okienko po kliknięciu).
+
+## Tylko nowe rekordy (`only_new`)
+
+`"only_new": true` w przepisie albo `run_recipe(..., only_new=true)` zapisuje tylko rekordy, których
+`dedupe_key` nie ma w żadnym wcześniejszym CSV tego przepisu w `output/<nazwa>/`. Wymaga `dedupe_key`.
+Nie powstają żadne dodatkowe pliki: pamięcią są Twoje CSV, więc usunięcie starych CSV oznacza, że te rekordy
+znów będą „nowe”. Przy `detail` znane elementy nie są nawet klikane (gdy `dedupe_key` jest polem z listy),
+a przy `detail_page` ich podstrony nie są pobierane. `latest.csv` zawiera wtedy tylko nowe rekordy z ostatniego
+uruchomienia (może być pusty).
+
 ## Generowane klasy CSS
 
 Strony w React/Vue często mają klasy typu `sc-fbIUUY`, `eRZbPQ`, `css-z7mtfw`, które zmieniają się po każdej
@@ -131,6 +165,8 @@ Scrapowanie: używaj narzędzi cheap-scrapling.
 6. Gdy dane (np. www firmy) pokazują się dopiero po kliknięciu elementu: inspect_page z click i css_selector="[role=dialog]", potem przepis z sekcją detail.
 7. Unikaj generowanych klas (sc-…, css-…, eRZbPQ): używaj tagów, ról, atrybutów i :has().
 8. Pliki CSV nie są dla ciebie widoczne (bez terminala): wiersze pokazuj przez preview_results.
+9. Nowy przepis zaczynaj od szkicu z inspect_page. Gdy test_recipe zwraca problems, popraw wskazane pola na podstawie item_outline, bez ponownego inspect_page.
+10. Lista doładowuje się przy przewijaniu lub przyciskiem: load_more. Szczegóły pod osobnym adresem: detail_page. Użytkownik chce tylko nowości: run_recipe z only_new=true.
 ```
 
 ## Rozwój lokalny
