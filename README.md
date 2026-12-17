@@ -1,6 +1,6 @@
 # CheapScraplingMCP
 
-Serwer MCP do tanich (w tokenach) scrapowania na silniku [Scrapling](https://github.com/D4Vinci/Scrapling).
+Serwer MCP do taniego (w tokenach) scrapowania na silniku [Scrapling](https://github.com/D4Vinci/Scrapling).
 
 AI ogląda stronę **raz** w skróconej formie, układa **przepis** (selektory CSS) i go testuje. Potem przepis
 uruchamia się **bez AI**: Scrapling przechodzi przez strony, wyniki trafiają do CSV, a do modelu wraca tylko
